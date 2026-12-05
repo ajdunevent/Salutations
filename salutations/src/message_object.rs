@@ -12,7 +12,7 @@ pub enum RowKind {
     Child,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Person {
     pub name: String,
     pub email: String,
@@ -24,7 +24,7 @@ impl Person {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct RowData {
     pub kind: RowKind,
     /// The thread's key (its root UID); the UID itself for a Single row.
@@ -113,5 +113,14 @@ impl MessageObject {
 
     pub fn data(&self) -> &RowData {
         self.imp().data.get().expect("data is set in MessageObject::new")
+    }
+
+    /// Shows the same thing as `other`, so it can stay in the list.
+    pub fn same_as(&self, other: &Self) -> bool {
+        self.data() == other.data()
+            && self.unread() == other.unread()
+            && self.starred() == other.starred()
+            && self.answered() == other.answered()
+            && self.forwarded() == other.forwarded()
     }
 }

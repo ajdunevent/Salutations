@@ -359,6 +359,13 @@ These shaped `salutations-core` and the app and apply to all later work.
 - The per-folder offline-sync state is in the folder's `cmeta` file under
   the cache directory, so clearing `~/.cache/salutations` also resets
   which folders are kept offline.
+- `GtkListView` (GTK 4.24) scrolls to its first item, or to the
+  selected one, when the item holding keyboard focus is removed; a press
+  on a row's button focuses the row. `MessageList::reload` splices only
+  the rows that changed and first moves focus to the row above the
+  removed ones. `scroll_to()` keeps the item where it was last drawn, so
+  calling it before the list has been laid out again pushes the rows
+  above that item down; `MessageList::select` waits for the next frame.
 - Evolution's `EMailSession` and `EMailUISession` are not in EDS. Their
   account, OAuth2, and password logic is reimplemented in
   `salutations-core/src/session.rs` and `auth.rs`. A rejected password

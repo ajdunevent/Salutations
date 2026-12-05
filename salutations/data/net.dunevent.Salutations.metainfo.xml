@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.5.2" date="2026-12-05">
+      <description>
+        <p>The message list no longer jumps when messages are deleted or moved, so deleting several in a row with the buttons on each message hits the one under the pointer.</p>
+      </description>
+    </release>
     <release version="0.5.1" date="2026-11-25">
       <description>
         <p>Background Apps shows what Salutations is doing: checking for mail, unread messages and when mail was last checked, unsent messages, and accounts that can't connect.</p>

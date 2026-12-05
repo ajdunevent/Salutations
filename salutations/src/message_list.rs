@@ -78,6 +78,8 @@ pub struct MessageList {
     selection: gtk::SingleSelection,
     state: RefCell<State>,
     suppress: Cell<bool>,
+    /// Rows changed since the last frame, so row positions are stale.
+    settling: Rc<Cell<bool>>,
     /// The current selection change comes from a navigation key, not a
     /// click or tap. Reset after the key event.
     key_nav: Cell<bool>,
@@ -247,6 +249,7 @@ impl MessageList {
             selection,
             state: RefCell::new(State { newest_first: true, threaded: true, ..Default::default() }),
             suppress: Cell::new(false),
+            settling: Rc::new(Cell::new(false)),
             key_nav: Cell::new(false),
             compact: Cell::new(false),
             rows: RefCell::new(HashMap::new()),
@@ -273,7 +276,7 @@ impl MessageList {
         crate::clock::connect_changed(move || {
             if let Some(this) = weak.upgrade() {
                 let keep = this.selected_uid();
-                this.reload(keep);
+                this.rebuild(keep, true);
             }
         });
         let weak = Rc::downgrade(&this);
@@ -375,6 +378,7 @@ impl MessageList {
         }
         self.kept.borrow_mut().clear();
         self.reload(self.selected_uid());
+        self.reveal_selected();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -930,6 +934,14 @@ impl MessageList {
             st.threaded = threaded;
         }
         self.reload(keep);
+        self.reveal_selected();
+    }
+
+    fn reveal_selected(&self) {
+        let p = self.selection.selected();
+        if p != gtk::INVALID_LIST_POSITION {
+            self.view.scroll_to(p, gtk::ListScrollFlags::NONE, None);
+        }
     }
 
     pub fn selected_uid(&self) -> Option<String> {
@@ -942,6 +954,11 @@ impl MessageList {
     /// Rebuilds the rows from the folder summary, keeping `keep` selected
     /// (and its thread expanded) when it still exists.
     pub fn reload(&self, keep: Option<String>) {
+        self.rebuild(keep, false);
+    }
+
+    /// `all` replaces every row, even those that look unchanged.
+    fn rebuild(&self, keep: Option<String>, all: bool) {
         self.load_threads();
         {
             let st = self.state.borrow();
@@ -956,9 +973,34 @@ impl MessageList {
                 .map(|t| t.key.clone())
         });
         self.state.borrow_mut().expanded = keep_thread;
-        let rows = self.build_rows();
+        let new = self.build_rows();
+        let old: Vec<MessageObject> =
+            (0..self.store.n_items()).filter_map(|i| self.store.item(i).and_downcast()).collect();
+        let same = |a: &MessageObject, b: &MessageObject| !all && a.same_as(b);
+        let head = old.iter().zip(&new).take_while(|(a, b)| same(a, b)).count();
+        let tail = old[head..].iter().rev().zip(new[head..].iter().rev()).take_while(|(a, b)| same(a, b)).count();
+        // GTK scrolls to the first row when the focused row goes away, so
+        // focus moves first to the row that will take its place.
+        let focus = self.view.root().and_then(|r| r.focus());
+        let item_widget = |o: &MessageObject| self.rows.borrow().get(o).and_then(|(h, _)| h.upgrade()).and_then(|h| h.parent());
+        let focused = focus.and_then(|f| old.iter().position(|o| item_widget(o).as_ref() == Some(&f)));
+        if focused.is_some_and(|p| p >= head && p < old.len() - tail)
+            && let Some(w) = old[..head].last().or(old[old.len() - tail..].first()).and_then(item_widget)
+        {
+            w.grab_focus();
+        }
+        if head + tail < old.len().max(new.len()) && !self.settling.replace(true) {
+            let settling = self.settling.clone();
+            after_paint(self.view.upcast_ref(), move || settling.set(false));
+        }
         self.suppress.set(true);
-        self.store.splice(0, self.store.n_items(), &rows);
+        self.store.splice(head as u32, (old.len() - head - tail) as u32, &new[head..new.len() - tail]);
+        let rows: Vec<MessageObject> = old[..head]
+            .iter()
+            .chain(&new[head..new.len() - tail])
+            .chain(&old[old.len() - tail..])
+            .cloned()
+            .collect();
         let pos = keep.and_then(|uid| {
             rows.iter()
                 .position(|r| r.data().uid.as_deref() == Some(uid.as_str()))
@@ -966,7 +1008,6 @@ impl MessageList {
         match pos {
             Some(p) => {
                 self.selection.set_selected(p as u32);
-                self.view.scroll_to(p as u32, gtk::ListScrollFlags::NONE, None);
                 self.state.borrow_mut().last = Some((p as u32, rows[p].clone()));
             }
             None => {
@@ -1151,8 +1192,20 @@ impl MessageList {
         self.suppress.set(true);
         self.selection.set_selected(pos);
         self.suppress.set(false);
-        self.view.scroll_to(pos, gtk::ListScrollFlags::FOCUS, None);
-        if let Some(row) = self.store.item(pos).and_downcast::<MessageObject>() {
+        let row = self.store.item(pos).and_downcast::<MessageObject>();
+        if self.settling.get() {
+            // GTK keeps a row it scrolls to where it was drawn last, which
+            // would push the rows above it down.
+            let (view, store, row) = (self.view.clone(), self.store.clone(), row.clone());
+            after_paint(self.view.upcast_ref(), move || {
+                if let Some(p) = (0..store.n_items()).find(|&i| store.item(i).and_downcast::<MessageObject>() == row) {
+                    view.scroll_to(p, gtk::ListScrollFlags::FOCUS, None);
+                }
+            });
+        } else {
+            self.view.scroll_to(pos, gtk::ListScrollFlags::FOCUS, None);
+        }
+        if let Some(row) = row {
             self.state.borrow_mut().last = Some((pos, row));
         }
     }
@@ -1426,6 +1479,22 @@ impl MessageList {
         });
         factory
     }
+}
+
+/// Runs `f` once after the next frame is drawn.
+fn after_paint(widget: &gtk::Widget, f: impl FnOnce() + 'static) {
+    let Some(clock) = widget.frame_clock() else { return f() };
+    let id: Rc<RefCell<Option<glib::SignalHandlerId>>> = Rc::default();
+    let (slot, f) = (id.clone(), RefCell::new(Some(f)));
+    *id.borrow_mut() = Some(clock.connect_after_paint(move |clock| {
+        if let Some(id) = slot.borrow_mut().take() {
+            clock.disconnect(id);
+        }
+        if let Some(f) = f.borrow_mut().take() {
+            f();
+        }
+    }));
+    widget.queue_draw();
 }
 
 /// Read, Star, Archive, and Delete at the top right of a row while the

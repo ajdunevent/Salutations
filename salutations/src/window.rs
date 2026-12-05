@@ -1751,7 +1751,7 @@ impl Window {
             let keep = self.list.selected_uid();
             drop(open);
             self.list.reload(keep);
-            if let Some((_, uid)) = self.viewer.current()
+            if let Some((_, uid)) = self.viewer.target()
                 && changes.removed.contains(&uid)
             {
                 self.viewer.clear();
