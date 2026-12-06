@@ -2,7 +2,7 @@
 
 **Lean mail for GNOME Online Accounts**
 
-![Salutations on the desktop, in light and dark styles](screenshots/desktop.png)
+![Salutations on the desktop, in light and dark styles](data/screenshots/desktop.png)
 
 Salutations reads and sends mail from the accounts you have already added
 in GNOME Online Accounts. There is nothing else to set up: switch Mail on
@@ -10,7 +10,7 @@ for an account in Settings and it shows up, folders and all.
 
 ## Made for phones as much as desktops
 
-![Salutations on a phone, in light and dark styles](screenshots/mobile.png)
+![Salutations on a phone, in light and dark styles](data/screenshots/mobile.png)
 
 - An adaptive layout: three panes on a wide screen, the message beside or
   below the list, and one pane at a time on a phone.
@@ -46,6 +46,8 @@ for an account in Settings and it shows up, folders and all.
   recipients, subject, mailing list, any header, attachments, sender
   verification, or whether the sender is in your contacts. Start one from
   any message, and run it once on what is already in your inbox.
+- An optional Unified Inbox that lists the Inboxes of the accounts you
+  choose together, with every action going to each message's own account.
 - Selection mode for working through many messages, with quick
   selection of all read, unread, starred, or unstarred messages.
 - Search a folder, an account, or every account, including message
@@ -89,10 +91,10 @@ Bugs and ideas are welcome in the
 If you would like to support the work,
 [donations](https://dunevent.net/donate) are appreciated.
 Building from source and the technical details are in
-[DEVELOPMENT.md](DEVELOPMENT.md).
+[DEVELOPMENT.md](data/DEVELOPMENT.md).
 
 ## License
 
 Salutations is free software under the GNU General Public License,
 version 3 or later. Some parts carry their own licenses; see
-[DEVELOPMENT.md](DEVELOPMENT.md#licensing).
+[DEVELOPMENT.md](data/DEVELOPMENT.md#licensing).

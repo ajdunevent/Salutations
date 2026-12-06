@@ -24,9 +24,9 @@ jobs:
       # Each Cargo version must equal the metainfo release; the first
       # match in each file is its [package] version.
       version-files: |
-        salutations/Cargo.toml: version = "(.+)"
-        salutations-core/Cargo.toml: version = "(.+)"
-        salutations-daemon/Cargo.toml: version = "(.+)"
+        crates/salutations/Cargo.toml: version = "(.+)"
+        crates/core/Cargo.toml: version = "(.+)"
+        crates/daemon/Cargo.toml: version = "(.+)"
       # Ponds updated at once after a release, one owner/repository per line. Without the
       # POND_TOKEN secret they pick the release up at their next scheduled check.
       ponds: |

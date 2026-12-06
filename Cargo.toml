@@ -5,9 +5,9 @@ members = [
     "bindings/edataserver-sys",
     "bindings/camel",
     "bindings/edataserver",
-    "salutations-core",
-    "salutations",
-    "salutations-daemon",
+    "crates/core",
+    "crates/salutations",
+    "crates/daemon",
 ]
 
 [workspace.package]
@@ -15,7 +15,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.88"
 
-# Optimised like release but quick to rebuild; scripts/dev.sh's default.
+# Optimised like release but quick to rebuild; build-aux/dev.sh's default.
 [profile.release-dev]
 inherits = "release"
 incremental = true

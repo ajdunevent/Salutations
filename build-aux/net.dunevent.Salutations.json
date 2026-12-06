@@ -153,10 +153,10 @@
                 "cargo --offline build --release -p salutations -p salutations-daemon",
                 "install -Dm755 target/release/salutations /app/bin/salutations",
                 "install -Dm755 target/release/salutations-window /app/bin/salutations-window",
-                "install -Dm644 salutations/data/net.dunevent.Salutations.desktop /app/share/applications/net.dunevent.Salutations.desktop",
-                "install -Dm644 salutations/data/net.dunevent.Salutations.metainfo.xml /app/share/metainfo/net.dunevent.Salutations.metainfo.xml",
-                "install -Dm644 salutations/data/icons/scalable/apps/net.dunevent.Salutations.svg /app/share/icons/hicolor/scalable/apps/net.dunevent.Salutations.svg",
-                "install -Dm644 salutations/data/icons/symbolic/apps/net.dunevent.Salutations-symbolic.svg /app/share/icons/hicolor/symbolic/apps/net.dunevent.Salutations-symbolic.svg"
+                "install -Dm644 crates/salutations/data/net.dunevent.Salutations.desktop /app/share/applications/net.dunevent.Salutations.desktop",
+                "install -Dm644 crates/salutations/data/net.dunevent.Salutations.metainfo.xml /app/share/metainfo/net.dunevent.Salutations.metainfo.xml",
+                "install -Dm644 crates/salutations/data/icons/scalable/apps/net.dunevent.Salutations.svg /app/share/icons/hicolor/scalable/apps/net.dunevent.Salutations.svg",
+                "install -Dm644 crates/salutations/data/icons/symbolic/apps/net.dunevent.Salutations-symbolic.svg /app/share/icons/hicolor/symbolic/apps/net.dunevent.Salutations-symbolic.svg"
             ],
             "sources": [
                 {
@@ -168,7 +168,7 @@
                         "build-dir",
                         "repo",
                         "build-aux",
-                        "screenshots"
+                        "data"
                     ]
                 },
                 "cargo-sources.json"
