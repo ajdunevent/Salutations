@@ -1463,15 +1463,24 @@ impl MessageList {
             // the same touch) can replace it.
             let pending: Rc<Cell<Option<(bool, bool, bool)>>> = Rc::new(Cell::new(None));
             let long_fired = Rc::new(Cell::new(false));
-            let (p, lf) = (pending.clone(), long_fired.clone());
+            // A tap on the highlighted row changes no selection, so it opens
+            // the row itself.
+            let tapped_selected = Rc::new(Cell::new(false));
+            let (p, lf, ts, press_item) = (pending.clone(), long_fired.clone(), tapped_selected.clone(), item.downgrade());
             click.connect_pressed(move |g, n, x, y| {
                 p.set(None);
                 lf.set(false);
+                ts.set(false);
                 let (Some(this), Some(holder)) = (weak.upgrade(), h.upgrade()) else { return };
                 let mods = g.current_event_state();
                 let ctrl = mods.contains(gtk::gdk::ModifierType::CONTROL_MASK);
                 let shift = mods.contains(gtk::gdk::ModifierType::SHIFT_MASK);
                 if !this.select_mode.get() && !ctrl && !shift {
+                    ts.set(
+                        n == 1
+                            && this.compact.get()
+                            && press_item.upgrade().and_then(|i| i.item()).is_some_and(|i| Some(i) == this.selection.selected_item()),
+                    );
                     return;
                 }
                 g.set_state(gtk::EventSequenceState::Claimed);
@@ -1487,6 +1496,11 @@ impl MessageList {
             click.connect_released(move |_, _, _, _| {
                 let (Some(this), Some(item)) = (w2.upgrade(), item_weak.upgrade()) else { return };
                 let Some(row) = item.item().and_downcast::<MessageObject>() else { return };
+                if tapped_selected.take() && !lf.get() && row.data().kind != RowKind::Summary {
+                    this.key_nav.set(false);
+                    this.open_selected();
+                    return;
+                }
                 if let Some((on_check, ctrl, shift)) = p.take()
                     && !lf.get()
                 {
