@@ -11,6 +11,7 @@ mod folder_pane;
 mod inline_image;
 mod label_bar;
 mod manage;
+mod markdown_marks;
 mod message_list;
 mod message_object;
 mod overflow_box;

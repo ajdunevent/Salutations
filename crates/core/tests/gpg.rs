@@ -70,7 +70,22 @@ fn sign_encrypt_round_trip() {
     crypto::protect_sync(&ctx, &msg, &out.content_part(false), Some(&fpr), None).unwrap();
     let (_, prot) = crypto::unprotect_sync(&ctx, &msg).expect("signed");
     assert!(!prot.encrypted);
-    assert!(matches!(prot.signature.unwrap().status, SignStatus::Good | SignStatus::Unknown));
+    let sig = prot.signature.unwrap();
+    assert!(matches!(sig.status, SignStatus::Good | SignStatus::Unknown));
+    assert!(sig.revocation.is_none() && sig.sent.is_some(), "{sig:?}");
+
+    // gpg's generated certificate gives no reason, so it is a hard
+    // revocation. gpg reports the signature as good.
+    let rev = std::fs::read_to_string(home.join("openpgp-revocs.d").join(format!("{fpr}.rev"))).unwrap();
+    // gpg prefixes the armor with ":" to prevent accidental import.
+    std::fs::write(home.join("rev.asc"), rev.replace(":-----BEGIN", "-----BEGIN")).unwrap();
+    gpg(&home, &["--import", home.join("rev.asc").to_str().unwrap()]);
+    let (_, prot) = crypto::unprotect_sync(&ctx, &msg).expect("signed");
+    let sig = prot.signature.unwrap();
+    let r = sig.revocation.as_ref().expect("revoked");
+    assert_eq!(r.reason, crypto::RevocationReason::Unspecified, "{sig:?}");
+    assert!(!r.reason.is_soft());
+    assert_eq!(sig.signer.and_then(|s| s.email).as_deref(), Some("alice@example.org"));
 
     let key = ctx.public_key_sync(&fpr).unwrap();
     let info = ctx.key_data_info_sync(&key).unwrap();

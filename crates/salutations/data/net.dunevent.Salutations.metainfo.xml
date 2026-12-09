@@ -70,6 +70,18 @@
   </screenshots>
 
   <releases>
+    <release version="0.7.0" date="2026-12-08">
+      <description>
+        <p>Markdown shows formatted as you write: headings take their size, and the marks for bold, italics, strikethrough, code, links, and headings show only where the cursor is. Preferences can show them everywhere.</p>
+        <p>Sending a message without a subject asks first.</p>
+        <p>The signing key is chosen from a list that shows each key's type, dates, and ID. A reminder shows when an account's key expires soon; how soon is set per account, and each expiration can be silenced. An expired or revoked key works as no key: messages are not signed or encrypted with it and it is not shared, and the composer says so. Expired and revoked keys of recipients count as missing.</p>
+      </description>
+    </release>
+    <release version="0.6.2" date="2026-12-08">
+      <description>
+        <p>Signatures by revoked keys are flagged. A key revoked as compromised, or without a reason, is never trusted; for a key retired or replaced, the message shows the retirement date and whether it was sent before then. The signer's name shows again for such keys, instead of "an unknown signer".</p>
+      </description>
+    </release>
     <release version="0.6.1" date="2026-12-06">
       <description>
         <p>On a phone, tapping the message highlighted with the arrow keys opens it.</p>

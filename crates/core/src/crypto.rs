@@ -123,6 +123,224 @@ fn unescape_colons(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyState {
+    Usable,
+    Expired,
+    Revoked,
+}
+
+/// A secret key in the keyring, usable or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnKey {
+    pub fingerprint: String,
+    /// The first user ID that is not revoked, else the first.
+    pub user_id: String,
+    /// Such as "RSA 4096" or "ed25519".
+    pub algorithm: String,
+    pub created: i64,
+    pub state: KeyState,
+    /// When signing or encrypting with it stops working: the primary key's
+    /// expiry, or the last usable signing or encryption key's, whichever is
+    /// first. None when nothing expires.
+    pub usable_until: Option<i64>,
+}
+
+impl OwnKey {
+    pub fn usable_at(&self, now: i64) -> bool {
+        self.state == KeyState::Usable && self.usable_until.is_none_or(|u| now < u)
+    }
+}
+
+/// Every secret key, unusable ones included, or why gpg could not list
+/// them.
+pub fn list_own_keys_sync() -> Result<Vec<OwnKey>, String> {
+    let out = std::process::Command::new("gpg")
+        .args(["--batch", "--with-colons", "--fixed-list-mode", "--list-secret-keys"])
+        .output()
+        .map_err(|e| format!("Cannot run gpg: {e}"))?;
+    let keys = parse_own_keys(&String::from_utf8_lossy(&out.stdout));
+    if !out.status.success() && keys.is_empty() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let line = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("gpg failed").trim();
+        return Err(line.trim_start_matches("gpg: ").to_string());
+    }
+    Ok(keys)
+}
+
+/// The secret key with `fingerprint`, or None when it is not in the
+/// keyring or gpg fails.
+pub fn own_key_sync(fingerprint: &str) -> Option<OwnKey> {
+    list_own_keys_sync().ok()?.into_iter().find(|k| k.fingerprint.eq_ignore_ascii_case(fingerprint))
+}
+
+fn algorithm_name(f: &[&str]) -> String {
+    let curve = f.get(16).copied().unwrap_or("");
+    if !curve.is_empty() {
+        return curve.to_string();
+    }
+    let bits = f.get(2).copied().unwrap_or("");
+    let name = match f.get(3).copied().unwrap_or("") {
+        "1" | "2" | "3" => "RSA",
+        "16" | "20" => "ElGamal",
+        "17" => "DSA",
+        other => return format!("Algorithm {other}"),
+    };
+    format!("{name} {bits}")
+}
+
+/// Parses `gpg --with-colons --fixed-list-mode --list-secret-keys`.
+fn parse_own_keys(listing: &str) -> Vec<OwnKey> {
+    struct Part {
+        caps: String,
+        /// The secret is in the keyring; "#" in field 15 marks a stub.
+        secret: bool,
+        valid: bool,
+        expires: Option<i64>,
+    }
+    struct Reading {
+        key: OwnKey,
+        primary_expires: Option<i64>,
+        parts: Vec<Part>,
+        user_ids: Vec<(bool, String)>,
+    }
+    fn finish(r: Reading, out: &mut Vec<OwnKey>) {
+        let mut key = r.key;
+        // Latest expiry among usable parts with `cap`; an inner None never
+        // expires, an outer None means no usable part has `cap`.
+        let until = |cap: char| -> Option<Option<i64>> {
+            let usable: Vec<&Part> = r.parts.iter().filter(|p| p.valid && p.secret && p.caps.contains(cap)).collect();
+            if usable.is_empty() {
+                return None;
+            }
+            Some(if usable.iter().any(|p| p.expires.is_none()) { None } else { usable.iter().filter_map(|p| p.expires).max() })
+        };
+        let sign = until('s');
+        if key.state == KeyState::Usable && sign.is_none() {
+            key.state = KeyState::Expired;
+        }
+        // Without an encryption key the account can sign but not encrypt;
+        // that does not end the key's use.
+        let ends = [r.primary_expires, sign.flatten(), until('e').flatten()];
+        key.usable_until = ends.into_iter().flatten().min();
+        key.user_id = r
+            .user_ids
+            .iter()
+            .find(|(revoked, _)| !revoked)
+            .or(r.user_ids.first())
+            .map(|(_, u)| u.clone())
+            .unwrap_or_default();
+        out.push(key);
+    }
+    let mut out = Vec::new();
+    let mut current: Option<Reading> = None;
+    let mut fpr_for_primary = false;
+    for line in listing.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        let field = |i: usize| f.get(i).copied().unwrap_or("");
+        match field(0) {
+            "sec" => {
+                if let Some(r) = current.take() {
+                    finish(r, &mut out);
+                }
+                let state = match field(1) {
+                    "r" => KeyState::Revoked,
+                    "e" => KeyState::Expired,
+                    _ => KeyState::Usable,
+                };
+                let expires = field(6).parse().ok();
+                current = Some(Reading {
+                    key: OwnKey {
+                        fingerprint: String::new(),
+                        user_id: String::new(),
+                        algorithm: algorithm_name(&f),
+                        created: field(5).parse().unwrap_or(0),
+                        state,
+                        usable_until: None,
+                    },
+                    primary_expires: expires,
+                    parts: vec![Part {
+                        caps: field(11).chars().filter(char::is_ascii_lowercase).collect(),
+                        secret: field(14) != "#",
+                        valid: !matches!(field(1), "e" | "r" | "d" | "i"),
+                        expires,
+                    }],
+                    user_ids: Vec::new(),
+                });
+                fpr_for_primary = true;
+            }
+            "ssb" => {
+                if let Some(r) = current.as_mut() {
+                    r.parts.push(Part {
+                        caps: field(11).to_string(),
+                        secret: field(14) != "#",
+                        valid: !matches!(field(1), "e" | "r" | "d" | "i"),
+                        expires: field(6).parse().ok(),
+                    });
+                }
+                fpr_for_primary = false;
+            }
+            "fpr" if fpr_for_primary => {
+                if let Some(r) = current.as_mut() {
+                    r.key.fingerprint = field(9).to_string();
+                }
+                fpr_for_primary = false;
+            }
+            "uid" => {
+                if let Some(r) = current.as_mut() {
+                    r.user_ids.push((field(1) == "r", unescape_colons(field(9))));
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(r) = current.take() {
+        finish(r, &mut out);
+    }
+    out
+}
+
+/// A public key that encryption to `address` can use, from `gpg
+/// --with-colons --fixed-list-mode --list-keys`: the newest whose
+/// capabilities include a usable encryption key, that is not disabled or
+/// set to never trust, and that has `address` on a user ID that is not
+/// revoked.
+fn usable_key_for(listing: &str, address: &str) -> Option<String> {
+    let address = address.to_ascii_lowercase();
+    // (fingerprint, created, usable, has the address) of each key.
+    let mut keys: Vec<(String, i64, bool, bool)> = Vec::new();
+    let mut fpr_for_primary = false;
+    for line in listing.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        let field = |i: usize| f.get(i).copied().unwrap_or("");
+        match field(0) {
+            "pub" => {
+                // Uppercase capabilities are those of the whole key.
+                let caps = field(11);
+                let usable = caps.contains('E') && !caps.contains('D') && field(8) != "n";
+                keys.push((String::new(), field(5).parse().unwrap_or(0), usable, false));
+                fpr_for_primary = true;
+            }
+            "sub" => fpr_for_primary = false,
+            "fpr" if fpr_for_primary => {
+                if let Some(k) = keys.last_mut() {
+                    k.0 = field(9).to_string();
+                }
+                fpr_for_primary = false;
+            }
+            "uid" if field(1) != "r" => {
+                if let Some(k) = keys.last_mut()
+                    && user_id_email(&unescape_colons(field(9))).as_deref() == Some(&address)
+                {
+                    k.3 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    keys.into_iter().filter(|k| k.2 && k.3).max_by_key(|k| k.1).map(|k| k.0)
+}
+
 /// The address in a user ID such as "Name <address>", lowercased.
 pub fn user_id_email(uid: &str) -> Option<String> {
     let addr = match (uid.rfind('<'), uid.rfind('>')) {
@@ -288,6 +506,59 @@ pub struct Signature {
     /// The signing key's ID or fingerprint, from gpg's report.
     pub key_id: Option<String>,
     pub error: Option<String>,
+    /// gpg reports a revoked key's signature as good, and Camel then
+    /// reports no signer.
+    pub revocation: Option<Revocation>,
+    /// Date header inside the signed part when present, else the message's.
+    /// The key holder sets it, as with the signature's timestamp, so it
+    /// serves for comparing with a revocation.
+    pub sent: Option<i64>,
+}
+
+impl Signature {
+    fn failed(error: impl Into<String>) -> Signature {
+        Signature { status: SignStatus::Bad, signer: None, key_id: None, error: Some(error.into()), revocation: None, sent: None }
+    }
+}
+
+/// Reason for Revocation subpacket code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevocationReason {
+    /// Code 0, or no reason subpacket.
+    Unspecified,
+    Superseded,
+    Compromised,
+    Retired,
+    UserIdInvalid,
+    Other(u8),
+}
+
+impl RevocationReason {
+    fn from_code(code: u8) -> RevocationReason {
+        match code {
+            0 => RevocationReason::Unspecified,
+            1 => RevocationReason::Superseded,
+            2 => RevocationReason::Compromised,
+            3 => RevocationReason::Retired,
+            0x20 => RevocationReason::UserIdInvalid,
+            n => RevocationReason::Other(n),
+        }
+    }
+
+    /// Soft revocations retire the key from their date; earlier signatures
+    /// stay valid. Any other reason, including none or an unknown code,
+    /// invalidates every signature (RFC 9580 5.2.3.31).
+    pub fn is_soft(self) -> bool {
+        matches!(self, RevocationReason::Superseded | RevocationReason::Retired | RevocationReason::UserIdInvalid)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revocation {
+    /// Unix time.
+    pub at: i64,
+    pub reason: RevocationReason,
+    pub comment: Option<String>,
 }
 
 fn signature_of(v: &Validity) -> Option<Signature> {
@@ -299,7 +570,127 @@ fn signature_of(v: &Validity) -> Option<Signature> {
         signer: v.signers.first().cloned(),
         key_id: v.sign_description.as_deref().and_then(key_id_in),
         error: None,
+        revocation: None,
+        sent: None,
     })
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SigningKey {
+    /// First user ID.
+    user_id: Option<String>,
+    /// Primary key's revocation, or the signing subkey's.
+    revocation: Option<Revocation>,
+}
+
+fn signing_key_sync(key_id: &str) -> Option<SigningKey> {
+    let out = std::process::Command::new("gpg")
+        .args(["--batch", "--with-colons", "--fixed-list-mode", "--with-subkey-fingerprints", "--list-sigs", "--", key_id])
+        .output()
+        .ok()?;
+    out.status.success().then(|| parse_signing_key(&String::from_utf8_lossy(&out.stdout), key_id))
+}
+
+/// Parses `gpg --with-colons --fixed-list-mode --with-subkey-fingerprints
+/// --list-sigs` for `key_id`, a (sub)key ID or fingerprint. A primary key
+/// revocation (rev, class 20x, before the first uid) covers every subkey; a
+/// subkey revocation (28x after its sub) covers that subkey. A hard
+/// revocation outranks soft ones; otherwise the earliest counts.
+fn parse_signing_key(listing: &str, key_id: &str) -> SigningKey {
+    #[derive(PartialEq)]
+    enum At {
+        Before,
+        Primary,
+        UserIds,
+        Subkey { signing: bool },
+    }
+    let key_id = key_id.to_ascii_uppercase();
+    let mut at = At::Before;
+    let mut out = SigningKey::default();
+    let mut found: Vec<Revocation> = Vec::new();
+    for line in listing.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        match f.first().copied() {
+            Some("pub") if at == At::Before => at = At::Primary,
+            // The ID matched more than one key; the first is used.
+            Some("pub") => break,
+            Some("uid") if at != At::Before => {
+                if at == At::Primary {
+                    at = At::UserIds;
+                }
+                if out.user_id.is_none() {
+                    out.user_id = f.get(9).filter(|s| !s.is_empty()).map(|s| unescape_colons(s));
+                }
+            }
+            Some("sub") if at != At::Before => at = At::Subkey { signing: false },
+            Some("fpr") => {
+                if let At::Subkey { signing } = &mut at {
+                    *signing = f.get(9).is_some_and(|fpr| fpr.to_ascii_uppercase().ends_with(&key_id));
+                }
+            }
+            Some("rev") => {
+                let class = f.get(10).copied().unwrap_or("");
+                let applies = match at {
+                    At::Primary => class.starts_with("20"),
+                    At::Subkey { signing: true } => class.starts_with("28"),
+                    _ => false,
+                };
+                if !applies {
+                    continue;
+                }
+                // "20x,01": class, then reason code when present.
+                let reason = class
+                    .split_once(',')
+                    .and_then(|(_, r)| u8::from_str_radix(r, 16).ok())
+                    .map_or(RevocationReason::Unspecified, RevocationReason::from_code);
+                found.push(Revocation {
+                    at: f.get(5).and_then(|t| t.parse().ok()).unwrap_or(0),
+                    reason,
+                    comment: f.get(20).filter(|s| !s.is_empty()).map(|s| unescape_colons(s)),
+                });
+            }
+            _ => {}
+        }
+    }
+    let hard = found.iter().filter(|r| !r.reason.is_soft()).min_by_key(|r| r.at);
+    out.revocation = hard.or_else(|| found.iter().min_by_key(|r| r.at)).cloned();
+    out
+}
+
+fn signer_of(user_id: &str) -> Signer {
+    let name = match user_id.rfind('<') {
+        Some(i) if user_id.ends_with('>') => user_id[..i].trim(),
+        _ if user_id.contains('@') && !user_id.contains(' ') => "",
+        _ => user_id.trim(),
+    };
+    Signer { name: Some(name.to_string()).filter(|s| !s.is_empty()), email: user_id_email(user_id) }
+}
+
+/// Adds what Camel's verification omits: the signing key's revocation, and
+/// the signer's name for a revoked key.
+fn check_signing_key_sync(sig: &mut Signature) {
+    if !matches!(sig.status, SignStatus::Good | SignStatus::Unknown) {
+        return;
+    }
+    let Some(key) = sig.key_id.as_deref().and_then(signing_key_sync) else { return };
+    sig.revocation = key.revocation;
+    if sig.signer.as_ref().is_none_or(|s| s.name.is_none() && s.email.is_none()) {
+        sig.signer = key.user_id.as_deref().map(signer_of);
+    }
+}
+
+/// Prefers a Date header inside `signed`, which the signature covers
+/// (protected headers), to the message's.
+fn sent_at(msg: &MimeMessage, signed: &MimePart) -> Option<i64> {
+    let inner = MediumExt::header(signed, "Date").and_then(|d| {
+        let d = std::ffi::CString::new(d.as_str()).ok()?;
+        let mut offset = 0;
+        // SAFETY: a valid C string and an out-parameter for the zone.
+        let t = unsafe { camel::ffi::camel_header_decode_date(d.as_ptr(), &mut offset) };
+        Some(t as i64)
+    });
+    // Camel returns 0 for an unreadable date and -1 without a header.
+    inner.filter(|t| *t > 0).or_else(|| Some(msg.date().0 as i64).filter(|t| *t > 0))
 }
 
 /// The key gpg names in its report ("using RSA key 0123…").
@@ -319,6 +710,16 @@ fn is(part: &MimePart, t: &str, s: &str) -> bool {
 /// what the protection was. None when the message is not protected.
 /// Runs gpg; blocks, and decrypting can ask for the passphrase.
 pub fn unprotect_sync(ctx: &GpgContext, msg: &MimeMessage) -> Option<(MimePart, Protection)> {
+    let (shown, mut prot) = unprotect_parts_sync(ctx, msg)?;
+    if let Some(sig) = prot.signature.as_mut() {
+        sig.sent = sent_at(msg, &shown);
+        check_signing_key_sync(sig);
+    }
+    Some((shown, prot))
+}
+
+/// [`unprotect_sync`] before the signing key is checked.
+fn unprotect_parts_sync(ctx: &GpgContext, msg: &MimeMessage) -> Option<(MimePart, Protection)> {
     let top: &MimePart = msg.upcast_ref();
     // A protected part at the top, or as the first part of a
     // multipart/mixed that a mailing list wrapped with a footer.
@@ -364,13 +765,8 @@ fn verified(ctx: &GpgContext, part: MimePart, mut prot: Protection) -> (MimePart
         .and_then(|mp| mp.part(0))
         .unwrap_or_else(|| part.clone());
     prot.signature = Some(match ctx.verify_sync(&part) {
-        Ok(v) => signature_of(&v).unwrap_or(Signature {
-            status: SignStatus::Bad,
-            signer: None,
-            key_id: None,
-            error: Some("No signature found".into()),
-        }),
-        Err(e) => Signature { status: SignStatus::Bad, signer: None, key_id: None, error: Some(e.message().to_string()) },
+        Ok(v) => signature_of(&v).unwrap_or_else(|| Signature::failed("No signature found")),
+        Err(e) => Signature::failed(e.message()),
     });
     (shown, prot)
 }
@@ -404,7 +800,7 @@ fn inline_sync(ctx: &GpgContext, part: &MimePart) -> Option<(MimePart, Protectio
         MimePartExt::set_content(&shown, strip_clearsign(&text).as_bytes(), Some("text/plain; charset=utf-8"));
         prot.signature = Some(match ctx.verify_sync(&wrapped) {
             Ok(v) => signature_of(&v)?,
-            Err(e) => Signature { status: SignStatus::Bad, signer: None, key_id: None, error: Some(e.message().to_string()) },
+            Err(e) => Signature::failed(e.message()),
         });
         Some((shown, prot))
     }
@@ -461,10 +857,11 @@ pub fn protect_sync(
     Ok(())
 }
 
-/// The key each address encrypts to: the newest key in the keyring with
-/// that address, so a key imported to replace an older one is used. The
-/// addresses without one are the error. Runs gpg; blocks.
-pub fn resolve_keys_sync(ctx: &GpgContext, addresses: &[String]) -> Result<Vec<String>, Vec<String>> {
+/// The key each address encrypts to: the newest usable key in the keyring
+/// with that address, so a key imported to replace an older one is used.
+/// Expired and revoked keys count as missing. The addresses without one
+/// are the error. Runs gpg; blocks.
+pub fn resolve_keys_sync(_ctx: &GpgContext, addresses: &[String]) -> Result<Vec<String>, Vec<String>> {
     let mut found = Vec::new();
     let mut missing = Vec::new();
     for a in addresses {
@@ -473,15 +870,14 @@ pub fn resolve_keys_sync(ctx: &GpgContext, addresses: &[String]) -> Result<Vec<S
             found.push(a.clone());
             continue;
         }
-        let newest = ctx
-            .public_key_info_sync(a)
-            .unwrap_or_default()
-            .into_iter()
-            // Trust 2 is "never": the user disabled the key.
-            .filter(|k| k.trust != 2 && key_has_address(k, a))
-            .max_by_key(|k| k.created);
-        match newest {
-            Some(k) => found.push(k.fingerprint),
+        // Camel's key listing lacks validity, so gpg is asked.
+        let listing = std::process::Command::new("gpg")
+            .args(["--batch", "--with-colons", "--fixed-list-mode", "--list-keys", "--", a])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        match usable_key_for(&listing, a) {
+            Some(fpr) => found.push(fpr),
             None => missing.push(a.clone()),
         }
     }
@@ -605,6 +1001,153 @@ mod tests {
     #[test]
     fn key_ids() {
         assert_eq!(key_id_in("gpg: using EDDSA key 0123456789ABCDEF0123").as_deref(), Some("0123456789ABCDEF0123"));
+    }
+
+    // gpg 2.4 output: primary key revoked without a reason (gpg's
+    // openpgp-revocs.d certificate), a second user ID, a subkey.
+    const REVOKED_PRIMARY: &str = "\
+tru::1:1796761394:0:3:1:5
+pub:r:2048:1:296513E7E99E28AB:1796761394:::-:::sc::::::23::0:
+fpr:::::::::6821B89141E3DFA3E5BE1478296513E7E99E28AB:
+rev:::1:296513E7E99E28AB:1796761394::::Old Name <old@example.org>:20x,00::6821B89141E3DFA3E5BE1478296513E7E99E28AB:::10:
+uid:r::::1796761394::6B74820B6DB7BB4EC9EF2BC9C7EB5761DE00A18C::Old Name <old@example.org>::::::::::0:
+sig:::1:296513E7E99E28AB:1796761394::::Old Name <old@example.org>:13x::6821B89141E3DFA3E5BE1478296513E7E99E28AB:::10:
+uid:r::::1796761394::9AB6E234C5E22B33AF611FF6309B36CE38EE3B0A::Second <s@example.org>::::::::::0:
+sig:::1:296513E7E99E28AB:1796761394::::Old Name <old@example.org>:13x::6821B89141E3DFA3E5BE1478296513E7E99E28AB:::10:
+sub:r:2048:1:7F4CC2F3A52BF882:1796761394::::::s::::::23:
+fpr:::::::::66CFEA70080F666ADFB1E1327F4CC2F3A52BF882:
+sig:::1:296513E7E99E28AB:1796761394::::Old Name <old@example.org>:18x::6821B89141E3DFA3E5BE1478296513E7E99E28AB:::10:
+";
+
+    // gpg 2.4 output: a signing subkey revoked as compromised, with a comment.
+    const REVOKED_SUBKEY: &str = "\
+pub:u:2048:1:1EEF7D0991FC4268:1796761401:::u:::scSC::::::23::0:
+fpr:::::::::F163FE5CA61AC29032C286541EEF7D0991FC4268:
+uid:u::::1796761401::AAAA::Sub Test <st@example.org>::::::::::0:
+sub:r:2048:1:4B45EDE732058A3D:1796761401::::::s::::::23:
+fpr:::::::::044D93353EFF206D3B4BCB434B45EDE732058A3D:
+rev:::1:1EEF7D0991FC4268:1796761402::::Sub Test <st@example.org>:28x,02::F163FE5CA61AC29032C286541EEF7D0991FC4268:::10:::::moved on:
+sub:u:2048:1:5555555555555555:1796761401::::::s::::::23:
+fpr:::::::::0000000000000000000000005555555555555555:
+";
+
+    #[test]
+    fn revoked_primary_key() {
+        let k = parse_signing_key(REVOKED_PRIMARY, "6821B89141E3DFA3E5BE1478296513E7E99E28AB");
+        assert_eq!(k.user_id.as_deref(), Some("Old Name <old@example.org>"));
+        let r = k.revocation.expect("revoked");
+        assert_eq!((r.at, r.reason, r.comment), (1796761394, RevocationReason::Unspecified, None));
+        assert!(!r.reason.is_soft());
+        // Covers the subkeys' signatures.
+        assert!(parse_signing_key(REVOKED_PRIMARY, "7F4CC2F3A52BF882").revocation.is_some());
+    }
+
+    #[test]
+    fn revoked_subkey() {
+        let k = parse_signing_key(REVOKED_SUBKEY, "044d93353eff206d3b4bcb434b45ede732058a3d");
+        let r = k.revocation.expect("revoked");
+        assert_eq!((r.at, r.reason, r.comment.as_deref()), (1796761402, RevocationReason::Compromised, Some("moved on")));
+        // Not the primary key, nor the other subkey.
+        assert_eq!(parse_signing_key(REVOKED_SUBKEY, "F163FE5CA61AC29032C286541EEF7D0991FC4268").revocation, None);
+        assert_eq!(parse_signing_key(REVOKED_SUBKEY, "5555555555555555").revocation, None);
+    }
+
+    #[test]
+    fn revocation_reasons() {
+        let with = |class: &str| {
+            let l = format!("pub:r:1:1:K:1:::-:::sc:\nfpr:::::::::FPR:\nrev:::1:K:100::::X:{class}::FPR:::10:\nuid:r::::1::H::X <x@example.org>:\n");
+            parse_signing_key(&l, "FPR").revocation.expect("revoked").reason
+        };
+        assert_eq!(with("20x,01"), RevocationReason::Superseded);
+        assert_eq!(with("20x,03"), RevocationReason::Retired);
+        assert_eq!(with("20x"), RevocationReason::Unspecified);
+        assert_eq!(with("20x,6e"), RevocationReason::Other(0x6e));
+        assert!(with("20x,01").is_soft() && with("20x,03").is_soft());
+        assert!(!with("20x,02").is_soft() && !with("20x,6e").is_soft());
+        // A user ID revocation (30x) is not the key's.
+        let l = "pub:u:1:1:K:1:::-:::sc:\nfpr:::::::::FPR:\nuid:r::::1::H::X <x@example.org>:\nrev:::1:K:100::::X:30x,20::FPR:::10:\n";
+        assert_eq!(parse_signing_key(l, "FPR").revocation, None);
+    }
+
+    #[test]
+    fn hard_revocation_wins() {
+        let l = "pub:r:1:1:K:1:::-:::sc:\nfpr:::::::::FPR:\nrev:::1:K:100::::X:20x,01::FPR:::10:\nrev:::1:K:200::::X:20x,02::FPR:::10:\nuid:r::::1::H::X:\n";
+        let r = parse_signing_key(l, "FPR").revocation.unwrap();
+        assert_eq!((r.at, r.reason), (200, RevocationReason::Compromised));
+    }
+
+    #[test]
+    fn signers_from_user_ids() {
+        assert_eq!(signer_of("Old Name <old@example.org>"), Signer { name: Some("Old Name".into()), email: Some("old@example.org".into()) });
+        assert_eq!(signer_of("old@example.org"), Signer { name: None, email: Some("old@example.org".into()) });
+        assert_eq!(signer_of("Just A Name"), Signer { name: Some("Just A Name".into()), email: None });
+    }
+
+    // gpg 2.4 output: a usable key whose encryption subkey expires before
+    // its primary key and its signing subkey, and an expired key.
+    const OWN_KEYS: &str = "\
+sec:u:3072:1:2A6289A12C9FA9BD:1796767534:1893520800::u:::scESC:::+:::23::0:
+fpr:::::::::FDF3FC62F07B265705FD08E62A6289A12C9FA9BD:
+grp:::::::::B5E1D630F77137FBBBF3932C3CF7A1CD53455818:
+uid:u::::1796767534::C83D095F10E5C083A5F930F60C37C94A4219C4D0::Good <good@example.org>::::::::::0:
+ssb:u:3072:1:07BD8FD0B0025245:1796767534:1875027600:::::e:::+:::23:
+fpr:::::::::FF2F2DE5C0C9FB0E12B0380707BD8FD0B0025245:
+grp:::::::::BA77CD59E5F52385CBD1FA024E6F91E604576BC8:
+ssb:u:255:22:C96DD7DEC631AAAA:1796767535:1830362400:::::s:::+::ed25519::
+fpr:::::::::E5DDF294CCB2FA62EC21574FC96DD7DEC631AAAA:
+grp:::::::::7D3DB11E44BD466A9AFE508EA2B6B919C9244E9D:
+sec:e:255:22:B6EFC403655EE415:1796767535:1796767536::u:::sc:::+::ed25519:::0:
+fpr:::::::::06087BF5F345733D543346F4B6EFC403655EE415:
+grp:::::::::DF26F3F10B807AA8C3C5AC02D4AE3A728B8532AE:
+uid:e::::1796767535::54348A716D387AEDB7B0D1898D7FCEB1BF7F410E::Old <old@example.org>::::::::::0:
+ssb:e:255:18:48AB06471A239E3D:1796767535:1796767536:::::e:::+::cv25519::
+fpr:::::::::A3B2DC975F00AED9BB1FD12E48AB06471A239E3D:
+grp:::::::::C8F4930CE5728526997E3812622F609856527DB6:
+";
+
+    #[test]
+    fn own_keys() {
+        let keys = parse_own_keys(OWN_KEYS);
+        assert_eq!(keys.len(), 2);
+        let good = &keys[0];
+        assert_eq!(good.fingerprint, "FDF3FC62F07B265705FD08E62A6289A12C9FA9BD");
+        assert_eq!((good.user_id.as_str(), good.algorithm.as_str(), good.created), ("Good <good@example.org>", "RSA 3072", 1796767534));
+        assert_eq!(good.state, KeyState::Usable);
+        // The encryption subkey's expiry comes first.
+        assert_eq!(good.usable_until, Some(1875027600));
+        assert!(good.usable_at(1875027599) && !good.usable_at(1875027600));
+        let old = &keys[1];
+        assert_eq!((old.state, old.algorithm.as_str()), (KeyState::Expired, "ed25519"));
+        assert!(!old.usable_at(0));
+    }
+
+    #[test]
+    fn own_key_parts() {
+        // A stub primary key ("#"), with signing only by a subkey that never
+        // expires: usable until the primary key expires.
+        let l = "sec:u:255:22:K:100:900::u:::scSC:::#::ed25519:::0:\nfpr:::::::::FPR:\nuid:r::::1::H::Gone <g@example.org>:\nuid:u::::1::H::Kept <k@example.org>:\nssb:u:255:22:S:100::::::s:::+::ed25519::\nfpr:::::::::SFPR:\n";
+        let k = &parse_own_keys(l)[0];
+        assert_eq!((k.fingerprint.as_str(), k.user_id.as_str()), ("FPR", "Kept <k@example.org>"));
+        assert_eq!((k.state, k.usable_until), (KeyState::Usable, Some(900)));
+        // Every signing key expired or without its secret: not usable.
+        let l = "sec:u:255:22:K:100:::u:::cSC:::+::ed25519:::0:\nfpr:::::::::FPR:\nssb:e:255:22:S:100:200:::::s:::+::ed25519::\nssb:u:255:22:T:100::::::s:::#::ed25519::\n";
+        assert_eq!(parse_own_keys(l)[0].state, KeyState::Expired);
+        assert_eq!(parse_own_keys("sec:r:4096:1:K:100:::u:::scESC:::+:::23::0:\nfpr:::::::::FPR:\n")[0].state, KeyState::Revoked);
+    }
+
+    #[test]
+    fn recipient_keys() {
+        // gpg 2.4 output.
+        let good = "tru::1:1796767537:1893520800:3:1:5\npub:u:3072:1:2A6289A12C9FA9BD:1796767534:1893520800::u:::scESC::::::23::0:\nfpr:::::::::FDF3FC62F07B265705FD08E62A6289A12C9FA9BD:\nuid:u::::1796767534::C83D095F10E5C083A5F930F60C37C94A4219C4D0::Good <good@example.org>::::::::::0:\nsub:u:3072:1:07BD8FD0B0025245:1796767534:1875027600:::::e::::::23:\nfpr:::::::::FF2F2DE5C0C9FB0E12B0380707BD8FD0B0025245:\n";
+        let expired = "pub:e:255:22:B6EFC403655EE415:1796767535:1796767536::u:::sc:::::ed25519:::0:\nfpr:::::::::06087BF5F345733D543346F4B6EFC403655EE415:\nuid:e::::1796767535::54348A716D387AEDB7B0D1898D7FCEB1BF7F410E::Old <old@example.org>::::::::::0:\nsub:e:255:18:48AB06471A239E3D:1796767535:1796767536:::::e:::::cv25519::\nfpr:::::::::A3B2DC975F00AED9BB1FD12E48AB06471A239E3D:\n";
+        assert_eq!(usable_key_for(good, "Good@Example.org").as_deref(), Some("FDF3FC62F07B265705FD08E62A6289A12C9FA9BD"));
+        assert_eq!(usable_key_for(expired, "old@example.org"), None);
+        // A newer key that cannot encrypt loses to an older one that can.
+        let newer_expired = expired.replace(":1796767535:1796767536::u", ":1896767535:1796767536::u").replace("Old <old", "Good <good");
+        assert_eq!(usable_key_for(&format!("{good}{newer_expired}"), "good@example.org").as_deref(), Some("FDF3FC62F07B265705FD08E62A6289A12C9FA9BD"));
+        // Disabled, or the address only on a revoked user ID.
+        assert_eq!(usable_key_for(&good.replace("scESC", "scESCD"), "good@example.org"), None);
+        assert_eq!(usable_key_for(&good.replace("uid:u:", "uid:r:"), "good@example.org"), None);
     }
 
     #[test]

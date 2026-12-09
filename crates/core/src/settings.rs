@@ -101,6 +101,26 @@ pub struct ComposePrefs {
     pub autocrypt: bool,
     /// Also attach the public key; only while `autocrypt` is on.
     pub attach_key: AttachKey,
+    /// Days before the signing key expires to start reminding; 0 is never.
+    pub expiry_warning_days: u32,
+    /// Expiries not to remind about again, from [`ComposePrefs::expiry_tag`].
+    pub quiet_expiries: Vec<String>,
+    /// The last reminder: the key's fingerprint and the day, as
+    /// "FINGERPRINT@YYYY-MM-DD".
+    pub expiry_reminded: String,
+}
+
+impl ComposePrefs {
+    /// `fingerprint` expiring at `until`; a later expiry is a new tag, so
+    /// reminders return once the key is extended.
+    pub fn expiry_tag(fingerprint: &str, until: i64) -> String {
+        format!("{fingerprint}@{until}")
+    }
+
+    /// Reminders about `fingerprint` were turned off for some expiry.
+    pub fn quiets(&self, fingerprint: &str) -> bool {
+        self.quiet_expiries.iter().any(|t| t.split_once('@').is_some_and(|(f, _)| f.eq_ignore_ascii_case(fingerprint)))
+    }
 }
 
 impl Default for ComposePrefs {
@@ -116,6 +136,9 @@ impl Default for ComposePrefs {
             encrypt_replies: true,
             autocrypt: true,
             attach_key: AttachKey::Never,
+            expiry_warning_days: 30,
+            quiet_expiries: Vec::new(),
+            expiry_reminded: String::new(),
         }
     }
 }
@@ -165,6 +188,9 @@ pub struct Settings {
     pub read_on_response: bool,
     /// Plain-text mail in the monospace font instead of the interface font.
     pub plain_monospace: bool,
+    /// Markdown's formatting marks show everywhere in the composer instead
+    /// of around the cursor.
+    pub show_markdown_marks: bool,
     /// Ask before opening any link. Links whose text names another site
     /// ask regardless.
     pub confirm_links: bool,
@@ -239,6 +265,7 @@ impl Default for Settings {
             mark_read_delay: 2,
             read_on_response: false,
             plain_monospace: false,
+            show_markdown_marks: false,
             confirm_links: true,
             remove_tracking: true,
             remote_senders: Vec::new(),
@@ -349,6 +376,7 @@ impl Settings {
             .map(|l| l.iter().map(|v| v.to_string()).filter(|v| !v.is_empty()).collect())
             .unwrap_or_default();
         s.newest_first = kf.boolean(VIEW, "newest-first").unwrap_or(true);
+        s.show_markdown_marks = kf.boolean(VIEW, "markdown-marks").unwrap_or(false);
         s.threaded = kf.boolean(VIEW, "threaded").unwrap_or(true);
         s.list_width = kf.double(WINDOW, "list-width").ok().filter(|w| w.is_finite() && *w > 0.0);
         s.message_below = kf.boolean(VIEW, "message-below").unwrap_or(false);
@@ -398,6 +426,16 @@ impl Settings {
                     .unwrap_or_else(|_| kf.string(group, "encrypt").map_or(d.encrypt_replies, |v| v != "never")),
                 autocrypt: kf.boolean(group, "autocrypt").unwrap_or(d.autocrypt),
                 attach_key: kf.string(group, "attach-key").ok().and_then(|s| AttachKey::from_key(&s)).unwrap_or(d.attach_key),
+                expiry_warning_days: kf
+                    .integer(group, "expiry-warning-days")
+                    .ok()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(d.expiry_warning_days),
+                quiet_expiries: kf
+                    .string_list(group, "quiet-expiries")
+                    .map(|l| l.iter().map(|s| s.to_string()).filter(|s| !s.is_empty()).collect())
+                    .unwrap_or_default(),
+                expiry_reminded: kf.string(group, "expiry-reminded").map(|s| s.to_string()).unwrap_or_default(),
             };
             s.compose.insert(uid.to_string(), prefs);
         }
@@ -431,6 +469,7 @@ impl Settings {
         kf.set_boolean(UNIFIED, "enabled", self.unified_inbox);
         kf.set_string(UNIFIED, "excluded", &self.unified_excluded.join(";"));
         kf.set_boolean(VIEW, "newest-first", self.newest_first);
+        kf.set_boolean(VIEW, "markdown-marks", self.show_markdown_marks);
         kf.set_boolean(VIEW, "threaded", self.threaded);
         kf.set_boolean(BACKGROUND, "run", self.run_in_background);
         kf.set_boolean(BACKGROUND, "autostart", self.autostart);
@@ -461,6 +500,9 @@ impl Settings {
             kf.set_boolean(&group, "encrypt-replies", p.encrypt_replies);
             kf.set_boolean(&group, "autocrypt", p.autocrypt);
             kf.set_string(&group, "attach-key", p.attach_key.key());
+            kf.set_integer(&group, "expiry-warning-days", p.expiry_warning_days as i32);
+            kf.set_string(&group, "quiet-expiries", &p.quiet_expiries.join(";"));
+            kf.set_string(&group, "expiry-reminded", &p.expiry_reminded);
         }
         for (uid, p) in &self.sync {
             let group = format!("{SYNC}{uid}");

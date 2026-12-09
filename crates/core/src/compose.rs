@@ -622,6 +622,12 @@ fn quoted(depth: usize, text: &str) -> String {
 
 /// Renders Markdown to an HTML document. Line breaks are kept, as people
 /// expect in mail, and HTML written in the text is shown as text.
+/// The extensions messages are written with; the editor's mark hiding
+/// reads the text with the same ones.
+const MARKDOWN: pulldown_cmark::Options = pulldown_cmark::Options::ENABLE_TABLES
+    .union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH)
+    .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
+
 pub fn markdown_html(text: &str) -> String {
     markdown_html_with(text, &[])
 }
@@ -629,13 +635,12 @@ pub fn markdown_html(text: &str) -> String {
 /// [`markdown_html`], with image tokens for `inline` images drawn at
 /// their size and never wider than the message.
 pub fn markdown_html_with(text: &str, inline: &[Inline]) -> String {
-    use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
-    let options = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let known = |dest: &str| dest.strip_prefix("cid:").filter(|c| inline.iter().any(|i| i.cid == *c)).map(str::to_string);
     let mut events = Vec::new();
     // The image being read: its Content-ID, size, and alt text so far.
     let mut image: Option<(String, Size, String)> = None;
-    for e in Parser::new_ext(text, options) {
+    for e in Parser::new_ext(text, MARKDOWN) {
         if let Some((_, _, alt)) = image.as_mut() {
             match e {
                 Event::End(TagEnd::Image) => {
@@ -1201,9 +1206,195 @@ fn inline_name(part: &MimePart, cid: &str) -> Option<String> {
     (0..mp.number()).filter_map(|i| mp.part(i)).find_map(|p| inline_name(&p, cid))
 }
 
+/// How the editor shows Markdown: the formatting and the marks that make
+/// it. Offsets count characters, as a text buffer does.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MarkdownLayout {
+    pub styles: Vec<MarkdownStyle>,
+    /// Marks that can be hidden, with the construct they belong to.
+    pub marks: Vec<MarkdownMarks>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownStyle {
+    pub start: usize,
+    pub end: usize,
+    pub kind: StyleKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StyleKind {
+    Strong,
+    Emphasis,
+    Strike,
+    Code,
+    /// 1 to 6.
+    Heading(u8),
+}
+
+/// A construct's marks, shown while the cursor is within `start..=end`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownMarks {
+    pub start: usize,
+    pub end: usize,
+    pub ranges: Vec<(usize, usize)>,
+}
+
+/// Reads `text` as messages are rendered. Hidden are the marks of
+/// emphasis, strong emphasis, strikethrough, inline code, links, and ATX
+/// headings; those that give text its structure (list markers, quote
+/// markers, code fences, table pipes, rules, Setext underlines) stay.
+pub fn markdown_layout(text: &str) -> MarkdownLayout {
+    use pulldown_cmark::{Event, HeadingLevel, Parser, Tag};
+    // The character offset of each byte offset that starts a character,
+    // and of the end.
+    let mut chars = vec![0; text.len() + 1];
+    let mut n = 0;
+    for (i, c) in text.char_indices() {
+        chars[i] = n;
+        n += 1;
+        for b in 1..c.len_utf8() {
+            chars[i + b] = n;
+        }
+    }
+    chars[text.len()] = n;
+    #[derive(Clone, Copy)]
+    enum Kind {
+        Style(StyleKind),
+        Link,
+        Other,
+    }
+    struct Frame {
+        kind: Kind,
+        start: usize,
+        end: usize,
+        first: Option<usize>,
+        last: usize,
+    }
+    let note = |stack: &mut Vec<Frame>, start: usize, end: usize| {
+        if let Some(top) = stack.last_mut() {
+            top.first.get_or_insert(start);
+            top.last = top.last.max(end);
+        }
+    };
+    let mut out = MarkdownLayout::default();
+    let mut stack: Vec<Frame> = Vec::new();
+    for (event, range) in Parser::new_ext(text, MARKDOWN).into_offset_iter() {
+        match event {
+            Event::Start(tag) => {
+                note(&mut stack, range.start, range.end);
+                let kind = match tag {
+                    Tag::Strong => Kind::Style(StyleKind::Strong),
+                    Tag::Emphasis => Kind::Style(StyleKind::Emphasis),
+                    Tag::Strikethrough => Kind::Style(StyleKind::Strike),
+                    Tag::Link { .. } => Kind::Link,
+                    Tag::Heading { level, .. } => Kind::Style(StyleKind::Heading(match level {
+                        HeadingLevel::H1 => 1,
+                        HeadingLevel::H2 => 2,
+                        HeadingLevel::H3 => 3,
+                        HeadingLevel::H4 => 4,
+                        HeadingLevel::H5 => 5,
+                        HeadingLevel::H6 => 6,
+                    })),
+                    _ => Kind::Other,
+                };
+                stack.push(Frame { kind, start: range.start, end: range.end, first: None, last: range.start });
+            }
+            Event::End(_) => {
+                let Some(f) = stack.pop() else { continue };
+                let Some(first) = f.first else { continue };
+                // A heading's range takes in its line break.
+                let end = f.start + text[f.start..f.end].trim_end_matches(['\n', '\r']).len();
+                let style = |kind, start, end| MarkdownStyle { start: chars[start], end: chars[end], kind };
+                let hide = |ranges: &[(usize, usize)]| MarkdownMarks {
+                    start: chars[f.start],
+                    end: chars[end],
+                    ranges: ranges.iter().filter(|(a, b)| a < b).map(|(a, b)| (chars[*a], chars[*b])).collect(),
+                };
+                match f.kind {
+                    Kind::Style(kind @ StyleKind::Heading(_)) => {
+                        out.styles.push(style(kind, f.start, end));
+                        // A Setext heading's underline is a separate line.
+                        if text[f.start..].starts_with('#') {
+                            out.marks.push(hide(&[(f.start, first), (f.last.min(end), end)]));
+                        }
+                    }
+                    Kind::Style(kind) => {
+                        out.styles.push(style(kind, first, f.last));
+                        out.marks.push(hide(&[(f.start, first), (f.last, end)]));
+                    }
+                    Kind::Link => out.marks.push(hide(&[(f.start, first), (f.last, end)])),
+                    Kind::Other => {}
+                }
+            }
+            Event::Code(_) => {
+                note(&mut stack, range.start, range.end);
+                let code = &text[range.clone()];
+                let ticks = code.len() - code.trim_start_matches('`').len();
+                let closing = code.len() - code.trim_end_matches('`').len();
+                let (inner_start, inner_end) = (range.start + ticks, range.end - closing);
+                if ticks > 0 && closing > 0 && inner_start <= inner_end {
+                    out.styles.push(MarkdownStyle { start: chars[inner_start], end: chars[inner_end], kind: StyleKind::Code });
+                    out.marks.push(MarkdownMarks {
+                        start: chars[range.start],
+                        end: chars[range.end],
+                        ranges: vec![(chars[range.start], chars[inner_start]), (chars[inner_end], chars[range.end])],
+                    });
+                }
+            }
+            _ => note(&mut stack, range.start, range.end),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn marks(text: &str) -> Vec<(usize, usize)> {
+        markdown_layout(text).marks.into_iter().flat_map(|m| m.ranges).collect()
+    }
+
+    fn styles(text: &str) -> Vec<(usize, usize, StyleKind)> {
+        markdown_layout(text).styles.into_iter().map(|s| (s.start, s.end, s.kind)).collect()
+    }
+
+    #[test]
+    fn layout_inline() {
+        assert_eq!(styles("**bold** and *it*"), vec![(2, 6, StyleKind::Strong), (14, 16, StyleKind::Emphasis)]);
+        assert_eq!(marks("**bold** and *it*"), vec![(0, 2), (6, 8), (13, 14), (16, 17)]);
+        assert_eq!(styles("~~gone~~"), vec![(2, 6, StyleKind::Strike)]);
+        assert_eq!(marks("~~gone~~"), vec![(0, 2), (6, 8)]);
+        assert_eq!(styles("`code`"), vec![(1, 5, StyleKind::Code)]);
+        assert_eq!(marks("`code`"), vec![(0, 1), (5, 6)]);
+        // Character offsets, not bytes.
+        assert_eq!(marks("é **ü**"), vec![(2, 4), (5, 7)]);
+        // Every mark of nested emphasis hides.
+        let mut nested = marks("***x***");
+        nested.sort();
+        assert_eq!(nested.iter().map(|(a, b)| b - a).sum::<usize>(), 6);
+    }
+
+    #[test]
+    fn layout_links_and_headings() {
+        let l = markdown_layout("[text](https://example.org)");
+        assert_eq!((l.marks[0].start, l.marks[0].end), (0, 27));
+        assert_eq!(l.marks[0].ranges, vec![(0, 1), (5, 27)]);
+        assert_eq!(marks("<https://example.org>"), vec![(0, 1), (20, 21)]);
+        assert_eq!(styles("# Title\n\nbody"), vec![(0, 7, StyleKind::Heading(1))]);
+        assert_eq!(marks("# Title\n\nbody"), vec![(0, 2)]);
+        assert_eq!(marks("## Closed ##\n"), vec![(0, 3), (9, 12)]);
+        // A Setext heading is styled; its underline stays.
+        assert_eq!(styles("Title\n===\n"), vec![(0, 9, StyleKind::Heading(1))]);
+        assert!(marks("Title\n===\n").is_empty());
+    }
+
+    #[test]
+    fn layout_leaves_structure() {
+        assert!(marks("- item\n> quote\n\n```\ncode\n```\n\n| a |\n|---|\n").is_empty());
+        assert!(styles("snake_case_name and 2_3_4").is_empty());
+    }
 
     #[test]
     fn importance() {

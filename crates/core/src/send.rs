@@ -110,7 +110,9 @@ pub async fn prepare(ctx: camel::GpgContext, out: &Outgoing, keys: Option<Keys>,
     let job = Handoff((out.clone(), ctx));
     gio::spawn_blocking(move || {
         let Handoff((mut out, ctx)) = job;
-        if !draft && keys.autocrypt {
+        // An expired or revoked key is not shared, as without a key.
+        let usable = || crate::crypto::own_key_sync(&keys.signer).is_some_and(|k| k.usable_at(glib::real_time() / 1_000_000));
+        if !draft && keys.autocrypt && usable() {
             let key = ctx.public_key_sync(&keys.signer)?;
             out.autocrypt = Some(crate::crypto::autocrypt_header(&out.from.email, &key));
         }

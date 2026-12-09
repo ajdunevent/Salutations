@@ -42,6 +42,18 @@ impl Drop for Compose {
     }
 }
 
+/// The composer's banner for an account key that cannot be used.
+fn key_problem(key: Option<&crypto::OwnKey>, fingerprint: &str) -> String {
+    let id = crate::viewer::short_key(fingerprint);
+    let what = match key {
+        None => format!("Your signing key {id} is not in your keyring."),
+        Some(k) if k.state == crypto::KeyState::Revoked => format!("Your signing key {id} was revoked."),
+        Some(crypto::OwnKey { usable_until: Some(t), .. }) => format!("Your signing key {id} expired on {}.", crate::clock::day(*t)),
+        Some(_) => format!("Your signing key {id} has expired."),
+    };
+    format!("{what} This message won't be signed, encrypted, or include your key.")
+}
+
 /// A fingerprint in groups of four, as GnuPG prints it.
 pub(super) fn group_fingerprint(fpr: &str) -> String {
     fpr.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join(" ")
@@ -302,6 +314,7 @@ impl Window {
             attach: prefs.attach_key,
         });
         self.load_composer_key(&account, &out.from.email, &out.message_id);
+        self.check_composer_key(&account, &out.message_id);
         *self.compose.borrow_mut() =
             Some(Compose { account, draft_uid, original: replied, kind, idle: None, unsaved_since: None });
         self.content_stack.set_visible_child_name("composer");
@@ -356,6 +369,50 @@ impl Window {
         });
     }
 
+    /// Turns Sign and Encrypt off with a banner when the account's key
+    /// cannot be used, and notes when it stops being usable.
+    fn check_composer_key(self: &Rc<Self>, account: &AccountCtl, message_id: &str) {
+        self.composer_key_until.set(None);
+        let Some(signer) = Settings::get().compose_for(&account.account.uid).signing_key else { return };
+        let (this, uid, message_id) = (self.clone(), account.account.uid.clone(), message_id.to_string());
+        glib::spawn_future_local(async move {
+            let fingerprint = signer.clone();
+            let key = gio::spawn_blocking(move || crypto::own_key_sync(&fingerprint)).await.ok().flatten();
+            if this.composer.outgoing().message_id != message_id || this.composer.account() != uid {
+                return;
+            }
+            let now = glib::real_time() / 1_000_000;
+            match key {
+                Some(k) if k.usable_at(now) => {
+                    this.composer_key_until.set(k.usable_until);
+                    this.watch_composer_key();
+                }
+                k => this.composer.key_unusable(&key_problem(k.as_ref(), &signer)),
+            }
+        });
+    }
+
+    /// Checks the open composer's key again once its expiry passes. The
+    /// wall clock is compared each minute: GLib's timers pause while the
+    /// computer sleeps.
+    fn watch_composer_key(self: &Rc<Self>) {
+        if self.composer_key_watch.get() {
+            return;
+        }
+        self.composer_key_watch.set(true);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_seconds_local(60, move || {
+            let Some(this) = weak.upgrade() else { return glib::ControlFlow::Break };
+            let due = this.composer_key_until.get().is_some_and(|t| glib::real_time() / 1_000_000 >= t);
+            let account = this.compose.borrow().as_ref().map(|c| c.account.clone());
+            if let (true, Some(account)) = (due, account) {
+                // Rechecked with gpg in case the key was extended.
+                this.check_composer_key(&account, &this.composer.outgoing().message_id);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     /// Another account chosen in From: the message becomes that account's,
     /// and a draft already saved moves to its Drafts.
     fn composer_account_changed(self: &Rc<Self>, uid: &str) {
@@ -384,6 +441,7 @@ impl Window {
         );
         let out = self.composer.outgoing();
         self.load_composer_key(&new, &out.from.email, &out.message_id);
+        self.check_composer_key(&new, &out.message_id);
         self.composer.mark_dirty();
         let Some((old_account, old_uid)) = old else {
             self.schedule_save();
@@ -627,17 +685,39 @@ impl Window {
         }
     }
 
-    /// Send: an encrypted message first needs a key for every recipient.
+    /// Send: a message without a subject is confirmed first, and an
+    /// encrypted one needs a key for every recipient.
     fn send_composed(self: &Rc<Self>) {
         if self.compose.borrow().is_none() {
             return;
         }
+        if !self.composer.subject_is_blank() {
+            self.send_with_subject();
+            return;
+        }
+        let dialog = adw::AlertDialog::new(Some("Send without a subject?"), Some("This message has no subject."));
+        dialog.add_responses(&[("subject", "_Add Subject"), ("send", "_Send Anyway")]);
+        dialog.set_response_appearance("subject", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("subject"));
+        dialog.set_close_response("subject");
+        let this = self.clone();
+        dialog.connect_response(None, move |_, response| {
+            if response == "send" {
+                this.send_with_subject();
+            } else {
+                this.composer.focus_subject();
+            }
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    fn send_with_subject(self: &Rc<Self>) {
         // Images shrunk to their size are sent, not their originals.
         if self.composer.images_pending() {
             let this = self.clone();
             glib::spawn_future_local(async move {
                 this.composer.images_ready().await;
-                this.send_composed();
+                this.send_with_subject();
             });
             return;
         }

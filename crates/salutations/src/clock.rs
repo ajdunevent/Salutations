@@ -84,3 +84,12 @@ pub fn init() {
 pub fn time_format() -> &'static str {
     if use_24h() { "%H:%M" } else { "%l:%M %p" }
 }
+
+/// A date such as "Dec 8, 2026".
+pub fn day(ts: i64) -> String {
+    glib::DateTime::from_unix_local(ts)
+        .and_then(|d| d.format("%b %e, %Y"))
+        // %e pads single digits with a space.
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+}

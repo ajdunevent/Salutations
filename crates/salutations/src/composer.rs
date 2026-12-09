@@ -139,6 +139,7 @@ pub struct Composer {
     subject: gtk::Entry,
     buffer: sourceview5::Buffer,
     view: sourceview5::View,
+    marks: crate::markdown_marks::MarkdownMarks,
     format: gio::SimpleAction,
     format_button: gtk::MenuButton,
     /// The format the editor shows, which a change of format converts from.
@@ -163,6 +164,8 @@ pub struct Composer {
     /// A message forwarded as an attachment.
     forwarded: RefCell<Option<salutations_core::camel::MimeMessage>>,
     status: adw::Banner,
+    /// Why the account's key cannot sign or encrypt.
+    key_banner: adw::Banner,
     send_button: gtk::Button,
     /// Kept so a saved draft and the sent message share one Message-ID.
     message_id: RefCell<String>,
@@ -315,6 +318,7 @@ impl Composer {
                 }
             });
         }
+        let marks = crate::markdown_marks::MarkdownMarks::new(&buffer);
         let view = sourceview5::View::with_buffer(&buffer);
         view.set_wrap_mode(gtk::WrapMode::WordChar);
         view.set_vexpand(true);
@@ -415,6 +419,7 @@ impl Composer {
             .child(&column)
             .build();
         let status = adw::Banner::new("");
+        let key_banner = adw::Banner::new("");
         // Rich text is edited in a web view, which scrolls itself, under
         // the fields rather than inside their scroller.
         let rich_holder = gtk::Box::new(gtk::Orientation::Vertical, 0);
@@ -422,6 +427,7 @@ impl Composer {
         rich_holder.set_visible(false);
         let content = gtk::Box::new(gtk::Orientation::Vertical, 0);
         content.append(&status);
+        content.append(&key_banner);
         content.append(&scroller);
         content.append(&rich_holder);
 
@@ -458,6 +464,7 @@ impl Composer {
             subject,
             buffer,
             view,
+            marks,
             format,
             format_button,
             format_shown: Cell::new(Format::Markdown),
@@ -477,6 +484,7 @@ impl Composer {
             attachments: RefCell::new(Vec::new()),
             forwarded: RefCell::new(None),
             status,
+            key_banner,
             send_button,
             message_id: RefCell::new(String::new()),
             in_reply_to: RefCell::new(None),
@@ -541,12 +549,14 @@ impl Composer {
                 && let Some(this) = weak.upgrade()
             {
                 this.update_cursor();
+                this.marks.cursor_moved();
             }
         });
         let weak = Rc::downgrade(self);
         self.buffer.connect_changed(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.update_cursor();
+                this.update_marks();
             }
         });
         let weak = Rc::downgrade(self);
@@ -751,11 +761,28 @@ impl Composer {
     /// Shows the account's protection menu in its starting state.
     pub fn set_crypto(&self, setup: CryptoSetup) {
         self.setup.set(Some(setup));
+        self.key_banner.set_revealed(false);
         self.protection_button.set_visible(setup.available);
         self.key.borrow_mut().take();
         self.key_removed.set(false);
         self.protection.set_state(&setup.protection.key().to_variant());
         self.update_protection();
+    }
+
+    /// Shows `why` and turns Sign, Encrypt, and the key's attachment off,
+    /// as without a key, until the next [`Composer::set_crypto`].
+    pub fn key_unusable(self: &Rc<Self>, why: &str) {
+        self.key_banner.set_title(&glib::markup_escape_text(why));
+        self.key_banner.set_revealed(true);
+        let Some(mut setup) = self.setup.get() else { return };
+        if !setup.available {
+            return;
+        }
+        setup.available = false;
+        self.setup.set(Some(setup));
+        self.protection_button.set_visible(false);
+        self.update_protection();
+        self.update_key_tile();
     }
 
     /// The account's key, exported once the composer is open; attached
@@ -964,6 +991,7 @@ impl Composer {
         self.format_button.set_tooltip_text(Some(&format!("Format: {}", format.label())));
         self.format_button.set_icon_name(format_icon(format));
         self.update_language();
+        self.update_marks();
         let was = self.format_shown.replace(format);
         if !self.loading.get() && was != format {
             self.convert(was, format);
@@ -1186,6 +1214,10 @@ impl Composer {
         actions.add_action(&table);
     }
 
+    fn update_marks(&self) {
+        self.marks.text_changed(&self.slice(), self.format() == Format::Markdown);
+    }
+
     fn update_language(&self) {
         let lang = (self.format() == Format::Markdown)
             .then(|| sourceview5::LanguageManager::default().language("markdown"))
@@ -1383,6 +1415,15 @@ impl Composer {
         } else {
             self.view.grab_focus();
         }
+    }
+
+    /// "Re:" alone counts as a subject.
+    pub fn subject_is_blank(&self) -> bool {
+        self.subject.text().trim().is_empty()
+    }
+
+    pub fn focus_subject(&self) {
+        self.subject.grab_focus();
     }
 
     pub fn outgoing(&self) -> Outgoing {

@@ -26,6 +26,7 @@ use actions_bar::{ActionButtons, Place};
 
 mod actions_bar;
 mod compose;
+mod expiry;
 mod folders;
 mod import;
 mod keys;
@@ -234,6 +235,14 @@ pub struct Window {
     /// The message view or the composer.
     content_stack: gtk::Stack,
     compose: RefCell<Option<compose::Compose>>,
+    /// When the open composer's key stops being usable.
+    composer_key_until: Cell<Option<i64>>,
+    /// The minutely check of `composer_key_until` is running.
+    composer_key_watch: Cell<bool>,
+    /// Key expiry reminders are running.
+    expiry_watch: Cell<bool>,
+    /// When to check for expiring keys next, as a Unix time.
+    expiry_next: Cell<i64>,
     /// Its bottom bar holds Reply, Reply All, and Forward.
     viewer_view: adw::ToolbarView,
     /// Reply and Reply All as a button or as a format menu.
@@ -756,6 +765,10 @@ impl Window {
                 composer,
                 content_stack,
                 compose: RefCell::new(None),
+                composer_key_until: Cell::new(None),
+                composer_key_watch: Cell::new(false),
+                expiry_watch: Cell::new(false),
+                expiry_next: Cell::new(0),
                 viewer_view,
                 reply_stack,
                 reply_all_stack,
@@ -1575,6 +1588,7 @@ impl Window {
         self.update_title();
         self.update_unsent();
         self.update_unified();
+        self.watch_key_expiry();
     }
 
     fn sync_button_pressed(self: &Rc<Self>, obj: &FolderObject, button: &gtk::Button) {

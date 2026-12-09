@@ -237,7 +237,60 @@ fn label(classes: &[&str]) -> gtk::Label {
 }
 
 /// The last 16 hex digits of a fingerprint or key ID, in groups of four.
-fn short_key(k: &str) -> String {
+/// Error for a hard revocation or a message sent after a soft one; warning
+/// when the send time is unknown; the usual line with the retirement date
+/// when sent before it.
+fn revoked_banner(encrypted: bool, s: &crypto::Signature, who: &str) -> (&'static str, String, Option<&'static str>) {
+    use crypto::RevocationReason as R;
+    let Some(r) = &s.revocation else { unreachable!("called for revoked keys") };
+    let enc = if encrypted { "Encrypted. " } else { "" };
+    let on = crate::clock::day(r.at);
+    let note = r.comment.as_ref().map(|c| format!(" The owner's note: \"{c}\"")).unwrap_or_default();
+    let warn = "dialog-warning-symbolic";
+    if !r.reason.is_soft() {
+        let why = match r.reason {
+            R::Compromised => "as compromised".to_string(),
+            R::Unspecified => "without a reason".to_string(),
+            R::Other(n) => format!("for an unknown reason ({n})"),
+            R::Superseded | R::Retired | R::UserIdInvalid => unreachable!("soft"),
+        };
+        return (warn, format!("{enc}Signed by {who}, a key revoked {why} on {on}. Do not trust this signature.{note}"), Some("error"));
+    }
+    let reason = match r.reason {
+        R::Retired => "retired",
+        R::UserIdInvalid => "no longer valid",
+        _ => "superseded",
+    };
+    let unverified = if s.status == crypto::SignStatus::Unknown { ", a key you have not verified" } else { "" };
+    match s.sent {
+        Some(t) if t < r.at => (
+            if !unverified.is_empty() {
+                warn
+            } else if encrypted {
+                "channel-secure-symbolic"
+            } else {
+                "application-certificate-symbolic"
+            },
+            format!("{enc}Signed by {who}{unverified} (retired {on}; sent before then){note}"),
+            (!unverified.is_empty()).then_some("warning"),
+        ),
+        Some(_) => (
+            warn,
+            format!("{enc}Signed by {who} after the key was retired on {on}. Do not trust this signature.{note}"),
+            Some("error"),
+        ),
+        None => (
+            warn,
+            format!(
+                "{enc}Signed by {who}{unverified}. This key was retired on {on} ({reason}); signatures made before then are still valid.{note}"
+            ),
+            Some("warning"),
+        ),
+    }
+}
+
+/// The last 16 characters of a key ID or fingerprint, in groups of four.
+pub(crate) fn short_key(k: &str) -> String {
     let k = k.to_ascii_uppercase();
     let tail = &k[k.len().saturating_sub(16)..];
     tail.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join(" ")
@@ -1046,6 +1099,7 @@ impl Viewer {
                     format!("{}Signed with a key that is not in your keyring", if p.encrypted { "Encrypted. " } else { "" }),
                     Some("warning"),
                 ),
+                Some(s) if s.revocation.is_some() => revoked_banner(p.encrypted, s, &who(s)),
                 Some(s) if s.status == S::Unknown => (
                     "dialog-warning-symbolic",
                     format!("{}Signed by {}, a key you have not verified", if p.encrypted { "Encrypted. " } else { "" }, who(s)),
@@ -2087,6 +2141,37 @@ mod tests {
         assert_eq!(without_local_headers(raw), b"From: a@b\r\nSubject: s\r\n\r\nX-Evolution-Source: body\r\n");
         let raw = b"x-evolution-a: 1\nTo: c@d\n\nhi\n";
         assert_eq!(without_local_headers(raw), b"To: c@d\n\nhi\n");
+    }
+
+    fn revoked(reason: crypto::RevocationReason, sent: Option<i64>) -> (&'static str, String, Option<&'static str>) {
+        let s = crypto::Signature {
+            status: crypto::SignStatus::Good,
+            signer: None,
+            key_id: Some("477A96CDA073A3BB36D5DB384450B92EFC4D47F6".into()),
+            error: None,
+            revocation: Some(crypto::Revocation { at: 1_000_000, reason, comment: None }),
+            sent,
+        };
+        revoked_banner(true, &s, "AJ, key 4450 B92E FC4D 47F6")
+    }
+
+    #[test]
+    fn revoked_banners() {
+        use crypto::RevocationReason as R;
+        // Hard: untrusted whenever sent.
+        for reason in [R::Compromised, R::Unspecified, R::Other(9)] {
+            let (_, text, class) = revoked(reason, Some(1));
+            assert_eq!(class, Some("error"), "{reason:?}");
+            assert!(text.contains("Do not trust"), "{text}");
+        }
+        // Soft: trusted before the retirement, not after; a warning without a date.
+        let (icon, text, class) = revoked(R::Superseded, Some(999_999));
+        assert_eq!((icon, class), ("channel-secure-symbolic", None));
+        assert!(text.starts_with("Encrypted. Signed by AJ") && text.contains("sent before then"), "{text}");
+        assert_eq!(revoked(R::Superseded, Some(1_000_000)).2, Some("error"));
+        let (_, text, class) = revoked(R::Retired, None);
+        assert_eq!(class, Some("warning"));
+        assert!(text.contains("(retired)"), "{text}");
     }
 
     #[test]

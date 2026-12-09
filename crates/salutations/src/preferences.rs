@@ -5,6 +5,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use salutations_core::edataserver::SourceRegistry;
 use salutations_core::offline::{self, Download, OfflineSync, Refresh, TimeUnit, Window as AgeWindow};
+use salutations_core::crypto::{KeyState, OwnKey};
 use salutations_core::{Account, Settings};
 
 pub use crate::folder_prefs::FolderHooks;
@@ -311,6 +312,13 @@ pub fn show(
         .title("Use monospace font for plain-text messages")
         .active(settings.plain_monospace)
         .build();
+    let marks = adw::SwitchRow::builder()
+        .title("Show all markdown formatting marks")
+        .subtitle("Otherwise they show only where the cursor is")
+        .active(settings.show_markdown_marks)
+        .build();
+    let writing = adw::PreferencesGroup::builder().title("Writing").build();
+    writing.add(&marks);
     let confirm = adw::SwitchRow::builder()
         .title("Confirm before opening links")
         .subtitle("Links misrepresenting their destinations will always require confirmation")
@@ -415,6 +423,7 @@ pub fn show(
     background_group.add(&autostart);
     let page = adw::PreferencesPage::builder().title("General").icon_name("emblem-system-symbolic").build();
     page.add(&group);
+    page.add(&writing);
     page.add(&avatar_group);
     page.add(&notify_group);
     page.add(&crypto_group);
@@ -531,6 +540,11 @@ pub fn show(
         let on = row.is_active();
         s(&|st: &mut Settings| st.autostart = on);
         crate::background::apply_autostart();
+    });
+    let s = save.clone();
+    marks.connect_active_notify(move |row| {
+        let on = row.is_active();
+        s(&|st: &mut Settings| st.show_markdown_marks = on);
     });
     let s = save.clone();
     mono.connect_active_notify(move |row| {
@@ -749,7 +763,7 @@ fn account_subpage(
     adw::NavigationPage::builder().title(&name).child(&view).build()
 }
 
-fn save_compose(uid: &str, f: impl FnOnce(&mut salutations_core::ComposePrefs)) {
+pub(crate) fn save_compose(uid: &str, f: impl FnOnce(&mut salutations_core::ComposePrefs)) {
     let mut st = Settings::get();
     let mut prefs = st.compose_for(uid);
     f(&mut prefs);
@@ -973,6 +987,79 @@ fn sending_groups(account: &Account) -> Vec<adw::PreferencesGroup> {
     vec![sending, signature, options, encryption_group(account)]
 }
 
+/// The choices for "Warn before key expiry", in days; 0 is None.
+const WARN_DAYS: [(u32, &str); 5] = [(0, "None"), (2, "2 days"), (14, "14 days"), (30, "30 days"), (90, "90 days")];
+
+/// The key's line in the picker: algorithm, creation, and expiry or why
+/// it cannot be used.
+fn key_details(k: &OwnKey) -> String {
+    let use_line = match (k.state, k.usable_until) {
+        (KeyState::Revoked, _) => "Revoked".to_string(),
+        (KeyState::Expired, Some(t)) => format!("Expired {}", crate::clock::day(t)),
+        (KeyState::Expired, None) => "Expired".to_string(),
+        (KeyState::Usable, Some(t)) if !k.usable_at(glib::real_time() / 1_000_000) => format!("Expired {}", crate::clock::day(t)),
+        (KeyState::Usable, Some(t)) => format!("Expires {}", crate::clock::day(t)),
+        (KeyState::Usable, None) => "No expiry".to_string(),
+    };
+    format!("{} · Created {} · {use_line}", k.algorithm, crate::clock::day(k.created))
+}
+
+/// The Signing key row's subtitle, as markup.
+fn key_summary(keys: &[OwnKey], fingerprint: Option<&str>) -> String {
+    let Some(f) = fingerprint else { return "None".into() };
+    let id = crate::viewer::short_key(f);
+    match keys.iter().find(|k| k.fingerprint.eq_ignore_ascii_case(f)) {
+        Some(k) => glib::markup_escape_text(&format!("{}\n{}\n{id}", k.user_id, key_details(k))).to_string(),
+        None => format!("Missing key · {id}"),
+    }
+}
+
+/// A dialog listing None and the usable secret keys, those with `address`
+/// first, plus `current` when it is not usable; choosing one closes it.
+fn key_picker(parent: &impl IsA<gtk::Widget>, keys: &[OwnKey], current: Option<&str>, address: Option<&str>, pick: impl Fn(Option<String>) + 'static) {
+    let now = glib::real_time() / 1_000_000;
+    let mut shown: Vec<&OwnKey> =
+        keys.iter().filter(|k| k.usable_at(now) || current.is_some_and(|c| k.fingerprint.eq_ignore_ascii_case(c))).collect();
+    shown.sort_by_key(|k| salutations_core::crypto::user_id_email(&k.user_id).as_deref() != address);
+    let list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).css_classes(["boxed-list"]).build();
+    let row = |title: &str, subtitle: &str, on: bool| {
+        let r = adw::ActionRow::builder().title(title).subtitle(subtitle).activatable(true).build();
+        let check = gtk::Image::from_icon_name("object-select-symbolic");
+        // Kept in place when hidden, so the titles line up.
+        check.set_opacity(if on { 1.0 } else { 0.0 });
+        r.add_prefix(&check);
+        list.append(&r);
+    };
+    row("None", "Signing, encryption, and key sharing off", current.is_none());
+    let mut choices: Vec<Option<String>> = vec![None];
+    for k in &shown {
+        let on = current.is_some_and(|c| k.fingerprint.eq_ignore_ascii_case(c));
+        let subtitle = format!("{}\n{}", key_details(k), crate::viewer::short_key(&k.fingerprint));
+        row(&glib::markup_escape_text(&k.user_id), &glib::markup_escape_text(&subtitle), on);
+        choices.push(Some(k.fingerprint.clone()));
+    }
+    let column = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .margin_top(12)
+        .margin_bottom(24)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    column.append(&list);
+    let view = adw::ToolbarView::new();
+    view.add_top_bar(&adw::HeaderBar::new());
+    view.set_content(Some(&gtk::ScrolledWindow::builder().child(&column).propagate_natural_height(true).build()));
+    let dialog = adw::Dialog::builder().title("Signing Key").content_width(480).child(&view).build();
+    let d = dialog.clone();
+    list.connect_row_activated(move |_, r| {
+        if let Some(choice) = choices.get(r.index() as usize) {
+            pick(choice.clone());
+        }
+        d.close();
+    });
+    dialog.present(Some(parent));
+}
+
 /// The account's OpenPGP key, when it encrypts automatically, and how its
 /// public key is shared.
 fn encryption_group(account: &Account) -> adw::PreferencesGroup {
@@ -980,10 +1067,10 @@ fn encryption_group(account: &Account) -> adw::PreferencesGroup {
     let prefs = Settings::get().compose_for(&account.uid);
     let uid = account.uid.clone();
     let group = adw::PreferencesGroup::builder().title("Encryption").build();
-    let key = adw::ComboRow::builder()
-        .title("Signing key")
-        .model(&gtk::StringList::new(&["None"]))
-        .build();
+    let key = adw::ActionRow::builder().title("Signing key").subtitle("None").build();
+    let select = gtk::Button::builder().label("Select Key…").valign(gtk::Align::Center).build();
+    key.add_suffix(&select);
+    key.set_activatable_widget(Some(&select));
     group.add(&key);
     let encrypt_new = adw::SwitchRow::builder()
         .title("Encrypt new messages automatically")
@@ -1017,60 +1104,91 @@ fn encryption_group(account: &Account) -> adw::PreferencesGroup {
     // Styled as a child of the switch above.
     attach.add_css_class("preset-custom");
     group.add(&attach);
-    let dependents: Vec<gtk::Widget> =
-        vec![encrypt_new.clone().upcast(), encrypt_replies.clone().upcast(), autocrypt.clone().upcast(), attach.clone().upcast()];
+    let warn = adw::ComboRow::builder()
+        .title("Warn before key expiry")
+        .model(&gtk::StringList::new(&WARN_DAYS.iter().map(|(_, l)| *l).collect::<Vec<_>>()))
+        .selected(WARN_DAYS.iter().position(|(d, _)| *d == prefs.expiry_warning_days).unwrap_or(3) as u32)
+        .build();
+    group.add(&warn);
+    {
+        let uid = uid.clone();
+        warn.connect_selected_notify(move |row| {
+            let days = WARN_DAYS.get(row.selected() as usize).map_or(0, |(d, _)| *d);
+            save_compose(&uid, |p| p.expiry_warning_days = days);
+        });
+    }
+    let quiet = adw::ActionRow::builder().build();
+    let turn_on = gtk::Button::builder().label("Turn On").valign(gtk::Align::Center).build();
+    quiet.add_suffix(&turn_on);
+    group.add(&quiet);
+    let show_quiet = {
+        let (quiet, uid) = (quiet.clone(), uid.clone());
+        Rc::new(move |fingerprint: Option<&str>| {
+            let prefs = Settings::get().compose_for(&uid);
+            let off = fingerprint.filter(|f| prefs.quiets(f));
+            quiet.set_visible(off.is_some());
+            if let Some(f) = off {
+                quiet.set_title(&format!("Reminders off for {}", crate::viewer::short_key(f)));
+            }
+        })
+    };
+    show_quiet(prefs.signing_key.as_deref());
+    {
+        let (uid, quiet) = (uid.clone(), quiet.clone());
+        turn_on.connect_clicked(move |_| {
+            save_compose(&uid, |p| p.quiet_expiries.clear());
+            quiet.set_visible(false);
+        });
+    }
+    let dependents: Vec<gtk::Widget> = vec![
+        encrypt_new.clone().upcast(),
+        encrypt_replies.clone().upcast(),
+        autocrypt.clone().upcast(),
+        attach.clone().upcast(),
+        warn.clone().upcast(),
+    ];
     let has_key = prefs.signing_key.is_some();
     for d in &dependents {
         d.set_sensitive(has_key);
     }
 
     // The keys are listed by gpg, so the row fills in once it answers.
-    let fingerprints: Rc<RefCell<Vec<String>>> = Rc::default();
+    let keys: Rc<RefCell<Vec<OwnKey>>> = Rc::default();
+    let chosen = Rc::new(RefCell::new(prefs.signing_key.clone()));
     {
-        let (key, fps, current, address) = (key.downgrade(), fingerprints.clone(), prefs.signing_key.clone(), account.address.clone());
-        let (uid, deps) = (uid.clone(), dependents.clone());
+        let (key, keys, chosen) = (key.downgrade(), keys.clone(), chosen.clone());
         glib::spawn_future_local(async move {
-            let listed = gio::spawn_blocking(salutations_core::crypto::list_secret_keys_sync)
+            let listed = gio::spawn_blocking(salutations_core::crypto::list_own_keys_sync)
                 .await
                 .unwrap_or_else(|_| Err("gpg failed".into()));
             let Some(key) = key.upgrade() else { return };
-            // Without gpg's reason a failed listing looks like a missing key.
-            let mut keys = match listed {
-                Ok(keys) => keys,
-                Err(why) => {
-                    key.set_subtitle(&format!("Cannot list keys: {why}"));
-                    Vec::new()
+            match listed {
+                Ok(listed) => {
+                    *keys.borrow_mut() = listed;
+                    key.set_subtitle(&key_summary(&keys.borrow(), chosen.borrow().as_deref()));
                 }
-            };
-            // Keys for the account's own address first.
-            keys.sort_by_key(|k| salutations_core::crypto::user_id_email(&k.user_id) != address);
-            let mut labels = vec!["None".to_string()];
-            labels.extend(keys.iter().map(|k| {
-                let tail = &k.fingerprint[k.fingerprint.len().saturating_sub(8)..];
-                format!("{} · {}", k.user_id, tail)
-            }));
-            let mut list: Vec<String> = keys.iter().map(|k| k.fingerprint.clone()).collect();
-            // A chosen key no longer in the keyring stays listed, so the
-            // row never shows a value other than the one in use.
-            if let Some(c) = &current
-                && !list.contains(c)
-            {
-                labels.push(format!("Missing key · {}", &c[c.len().saturating_sub(8)..]));
-                list.push(c.clone());
+                // Without gpg's reason a failed listing looks like a missing key.
+                Err(why) => key.set_subtitle(&format!("Cannot list keys: {}", glib::markup_escape_text(&why))),
             }
-            let model = gtk::StringList::new(&labels.iter().map(String::as_str).collect::<Vec<_>>());
-            key.set_model(Some(&model));
-            let selected = current.as_ref().and_then(|c| list.iter().position(|f| f == c)).map_or(0, |i| i + 1);
-            key.set_selected(selected as u32);
-            *fps.borrow_mut() = list;
-            let fps = fps.clone();
-            key.connect_selected_notify(move |row| {
-                let chosen = (row.selected() as usize).checked_sub(1).and_then(|i| fps.borrow().get(i).cloned());
+        });
+    }
+    {
+        let (row, address) = (key.clone(), account.address.clone());
+        let (uid, deps) = (uid.clone(), dependents.clone());
+        select.connect_clicked(move |button| {
+            let (listed, current) = (keys.borrow().clone(), chosen.borrow().clone());
+            let (row, keys, chosen, uid, deps) = (row.clone(), keys.clone(), chosen.clone(), uid.clone(), deps.clone());
+            let show_quiet = show_quiet.clone();
+            let pick = move |fingerprint: Option<String>| {
                 for d in &deps {
-                    d.set_sensitive(chosen.is_some());
+                    d.set_sensitive(fingerprint.is_some());
                 }
-                save_compose(&uid, |p| p.signing_key = chosen);
-            });
+                row.set_subtitle(&key_summary(&keys.borrow(), fingerprint.as_deref()));
+                show_quiet(fingerprint.as_deref());
+                save_compose(&uid, |p| p.signing_key = fingerprint.clone());
+                *chosen.borrow_mut() = fingerprint;
+            };
+            key_picker(button, &listed, current.as_deref(), address.as_deref(), pick);
         });
     }
     {
