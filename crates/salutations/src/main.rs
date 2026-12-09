@@ -1,5 +1,6 @@
 mod background;
 mod clock;
+mod compose_view;
 mod composer;
 mod contact_menu;
 mod debug;

@@ -687,10 +687,10 @@ fn sent_at(msg: &MimeMessage, signed: &MimePart) -> Option<i64> {
         let mut offset = 0;
         // SAFETY: a valid C string and an out-parameter for the zone.
         let t = unsafe { camel::ffi::camel_header_decode_date(d.as_ptr(), &mut offset) };
-        Some(t as i64)
+        Some(t)
     });
     // Camel returns 0 for an unreadable date and -1 without a header.
-    inner.filter(|t| *t > 0).or_else(|| Some(msg.date().0 as i64).filter(|t| *t > 0))
+    inner.filter(|t| *t > 0).or_else(|| Some(msg.date().0).filter(|t| *t > 0))
 }
 
 /// The key gpg names in its report ("using RSA key 0123…").

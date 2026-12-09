@@ -1213,6 +1213,149 @@ pub struct MarkdownLayout {
     pub styles: Vec<MarkdownStyle>,
     /// Marks that can be hidden, with the construct they belong to.
     pub marks: Vec<MarkdownMarks>,
+    pub blocks: MarkdownBlocks,
+    /// Link reference definitions, as "[label]: address". The first
+    /// definition of a label is the one links use; a later one is ignored,
+    /// and none of them shows in the sent HTML.
+    pub definitions: Vec<(usize, usize)>,
+    pub references: Vec<Reference>,
+}
+
+/// A link that takes its address from a definition, as "[text][label]",
+/// "[label][]", or "[label]".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Reference {
+    pub link: (usize, usize),
+    pub definition: (usize, usize),
+}
+
+/// The block structure the editor draws: list markers, quote bars, code
+/// boxes, rules, and table grids. Ranges are `(start, end)` in characters,
+/// line ends excluded.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MarkdownBlocks {
+    pub items: Vec<ListItem>,
+    pub quotes: Vec<QuoteLine>,
+    pub code: Vec<CodeBlock>,
+    pub rules: Vec<(usize, usize)>,
+    pub tables: Vec<MarkdownTable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListItem {
+    /// The item's first line.
+    pub line: (usize, usize),
+    /// "- ", "1. ", or for a task "- [ ] ", with the following space.
+    pub marker: (usize, usize),
+    /// 0 for an outermost list.
+    pub depth: usize,
+    pub kind: ItemKind,
+    /// Which list the item is in, counted through the text; items of one
+    /// list are renumbered together.
+    pub list: usize,
+    /// Where the item ends, nested items included.
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    Bullet,
+    /// `digits` holds the number as typed; `sent` is the number the
+    /// message shows, counted from the list's first.
+    Number { digits: (usize, usize), sent: u64 },
+    /// `mark` is the character between the brackets.
+    Task { checked: bool, mark: usize },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteLine {
+    pub line: (usize, usize),
+    /// 1 inside one quote, 2 inside a quote in a quote, and so on.
+    pub depth: usize,
+    /// The ">" marks with their spaces; empty on a lazy continuation line.
+    pub marker: (usize, usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeBlock {
+    /// From the first line's start to the last line's end, fences included.
+    pub lines: (usize, usize),
+    /// The fence lines, when fenced.
+    pub fences: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    None,
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkdownTable {
+    pub aligns: Vec<Align>,
+    /// The header row first.
+    pub rows: Vec<TableRow>,
+    /// The "|---|" line under the header.
+    pub delimiter: (usize, usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableRow {
+    pub line: (usize, usize),
+    pub cells: Vec<TableCell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableCell {
+    /// Between the pipes, spaces included.
+    pub span: (usize, usize),
+    /// The text, without the spaces around it.
+    pub text: (usize, usize),
+    /// The pipes on either side, when present.
+    pub before: Option<usize>,
+    pub after: Option<usize>,
+}
+
+/// The digit replacements that make every ordered list in `blocks` with
+/// index `list` show its numbers as sent: (start, end, digits).
+pub fn renumbering(text: &str, blocks: &MarkdownBlocks, list: usize) -> Vec<(usize, usize, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    blocks
+        .items
+        .iter()
+        .filter(|i| i.list == list)
+        .filter_map(|i| match i.kind {
+            ItemKind::Number { digits: (a, b), sent } => {
+                let typed: String = chars.get(a..b)?.iter().collect();
+                (typed.parse::<u64>().ok() != Some(sent)).then(|| (a, b, sent.to_string()))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Spaces for the tabs before the markers of the list with index `list`,
+/// to the column Markdown reads them as reaching, a tab stop every four:
+/// (start, end, spaces). The editor hides a marker's indentation, and a
+/// hidden tab still widens to its tab stop. Items in quotes keep their
+/// tabs, which Markdown splits around the ">".
+pub fn detabbing(text: &str, blocks: &MarkdownBlocks, list: usize) -> Vec<(usize, usize, String)> {
+    let chars: Vec<char> = text.chars().collect();
+    blocks
+        .items
+        .iter()
+        .filter(|i| i.list == list)
+        .filter_map(|i| {
+            let lead = chars.get(i.line.0..i.marker.0)?;
+            if !lead.contains(&'\t') || !lead.iter().all(|c| matches!(c, ' ' | '\t')) {
+                return None;
+            }
+            let column = lead.iter().fold(0, |col, c| if *c == '\t' { col / 4 * 4 + 4 } else { col + 1 });
+            Some((i.line.0, i.marker.0, " ".repeat(column)))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1230,6 +1373,17 @@ pub enum StyleKind {
     Code,
     /// 1 to 6.
     Heading(u8),
+    /// A link's text. `relative` when its address has no scheme, such as
+    /// "example.org", which mail clients cannot open.
+    Link { relative: bool },
+}
+
+/// Whether `dest` starts with a URI scheme, as "https:" or "mailto:" do.
+fn has_scheme(dest: &str) -> bool {
+    dest.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
 }
 
 /// A construct's marks, shown while the cursor is within `start..=end`.
@@ -1240,12 +1394,12 @@ pub struct MarkdownMarks {
     pub ranges: Vec<(usize, usize)>,
 }
 
-/// Reads `text` as messages are rendered. Hidden are the marks of
-/// emphasis, strong emphasis, strikethrough, inline code, links, and ATX
-/// headings; those that give text its structure (list markers, quote
-/// markers, code fences, table pipes, rules, Setext underlines) stay.
+/// Reads `text` as messages are rendered, with the marks of emphasis,
+/// strong emphasis, strikethrough, inline code, links, headings, and
+/// backslash escapes. Block marks (list and quote markers, code fences,
+/// table pipes, rules) are in the layout's blocks.
 pub fn markdown_layout(text: &str) -> MarkdownLayout {
-    use pulldown_cmark::{Event, HeadingLevel, Parser, Tag};
+    use pulldown_cmark::{Event, HeadingLevel, LinkType, Parser, Tag};
     // The character offset of each byte offset that starts a character,
     // and of the end.
     let mut chars = vec![0; text.len() + 1];
@@ -1261,7 +1415,7 @@ pub fn markdown_layout(text: &str) -> MarkdownLayout {
     #[derive(Clone, Copy)]
     enum Kind {
         Style(StyleKind),
-        Link,
+        Link(bool),
         Other,
     }
     struct Frame {
@@ -1279,15 +1433,58 @@ pub fn markdown_layout(text: &str) -> MarkdownLayout {
     };
     let mut out = MarkdownLayout::default();
     let mut stack: Vec<Frame> = Vec::new();
-    for (event, range) in Parser::new_ext(text, MARKDOWN).into_offset_iter() {
+    // Where the last event ended, or a container started. A backslash
+    // between there and a text's start escapes the text's first
+    // character; one inside a text is the character itself.
+    let mut after = 0;
+    let escape = |out: &mut MarkdownLayout, at: usize| {
+        out.marks.push(MarkdownMarks { start: chars[at], end: chars[at] + 2, ranges: vec![(chars[at], chars[at] + 1)] });
+    };
+    // Paragraphs, headings, and other blocks of text; a definition is
+    // outside them.
+    let mut leaves: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut events = Parser::new_ext(text, MARKDOWN).into_offset_iter();
+    let span = |r: &std::ops::Range<usize>| {
+        let end = r.start + text[r.clone()].trim_end_matches(['\n', '\r']).len();
+        (chars[r.start], chars[end])
+    };
+    let mut first_definitions: Vec<(usize, usize)> = events.reference_definitions().iter().map(|(_, d)| span(&d.span)).collect();
+    while let Some((event, mut range)) = events.next() {
+        // pulldown-cmark ends "[label][]" before its "[]".
+        if let Event::Start(Tag::Link { link_type: LinkType::Collapsed, .. }) = &event
+            && text[range.end..].starts_with("[]")
+        {
+            range.end += 2;
+        }
+        if let Event::Start(Tag::Link { link_type, id, .. }) = &event
+            && matches!(link_type, LinkType::Reference | LinkType::Collapsed | LinkType::Shortcut)
+            && let Some(def) = events.reference_definitions().get(id)
+        {
+            out.references.push(Reference { link: (chars[range.start], chars[range.end]), definition: span(&def.span) });
+        }
+        if matches!(event, Event::Start(Tag::Paragraph | Tag::Heading { .. } | Tag::CodeBlock(_) | Tag::Table(_) | Tag::HtmlBlock) | Event::Rule) {
+            leaves.push(range.clone());
+        }
+        let gap = after;
+        after = if matches!(event, Event::Start(_)) { range.start } else { range.end };
         match event {
+            Event::Text(_) if range.start > gap && text[..range.start].ends_with('\\') => {
+                escape(&mut out, range.start - 1);
+                note(&mut stack, range.start, range.end);
+            }
+            Event::HardBreak if text[range.clone()].starts_with('\\') => {
+                escape(&mut out, range.start);
+                note(&mut stack, range.start, range.end);
+            }
             Event::Start(tag) => {
                 note(&mut stack, range.start, range.end);
                 let kind = match tag {
                     Tag::Strong => Kind::Style(StyleKind::Strong),
                     Tag::Emphasis => Kind::Style(StyleKind::Emphasis),
                     Tag::Strikethrough => Kind::Style(StyleKind::Strike),
-                    Tag::Link { .. } => Kind::Link,
+                    Tag::Link { link_type, dest_url, .. } => {
+                        Kind::Link(link_type != pulldown_cmark::LinkType::Email && !has_scheme(&dest_url))
+                    }
                     Tag::Heading { level, .. } => Kind::Style(StyleKind::Heading(match level {
                         HeadingLevel::H1 => 1,
                         HeadingLevel::H2 => 2,
@@ -1314,16 +1511,22 @@ pub fn markdown_layout(text: &str) -> MarkdownLayout {
                 match f.kind {
                     Kind::Style(kind @ StyleKind::Heading(_)) => {
                         out.styles.push(style(kind, f.start, end));
-                        // A Setext heading's underline is a separate line.
                         if text[f.start..].starts_with('#') {
                             out.marks.push(hide(&[(f.start, first), (f.last.min(end), end)]));
+                        } else {
+                            // A Setext heading's underline is its last line.
+                            let underline = text[..end].rfind('\n').map_or(f.start, |i| i + 1);
+                            out.marks.push(hide(&[(underline.max(f.last), end)]));
                         }
                     }
                     Kind::Style(kind) => {
                         out.styles.push(style(kind, first, f.last));
                         out.marks.push(hide(&[(f.start, first), (f.last, end)]));
                     }
-                    Kind::Link => out.marks.push(hide(&[(f.start, first), (f.last, end)])),
+                    Kind::Link(relative) => {
+                        out.styles.push(style(StyleKind::Link { relative }, first, f.last));
+                        out.marks.push(hide(&[(f.start, first), (f.last, end)]));
+                    }
                     Kind::Other => {}
                 }
             }
@@ -1343,6 +1546,206 @@ pub fn markdown_layout(text: &str) -> MarkdownLayout {
                 }
             }
             _ => note(&mut stack, range.start, range.end),
+        }
+    }
+    // A label's later definitions, which links ignore, are found by their
+    // look: "[" at a line's start outside every block of text, then "]:".
+    let mut start = 0;
+    for line in text.split_inclusive('\n') {
+        let (quote, _) = quote_marks(line);
+        let rest = &line[quote..];
+        let lead = rest.len() - rest.trim_start_matches(' ').len();
+        let looks = lead <= 3 && rest[lead..].starts_with('[') && rest.contains("]:");
+        if looks && !leaves.iter().any(|r| r.contains(&start)) {
+            let line = span(&(start..start + line.len()));
+            if !first_definitions.iter().any(|d| d.0 <= line.0 && line.0 <= d.1) {
+                first_definitions.push(line);
+            }
+        }
+        start += line.len();
+    }
+    first_definitions.sort();
+    out.definitions = first_definitions;
+    out.blocks = markdown_blocks(text, &chars);
+    out
+}
+
+/// The line holding byte `at`, as byte offsets, its end excluded.
+fn line_at(text: &str, at: usize) -> (usize, usize) {
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    (start, end.max(start))
+}
+
+/// Bytes of the quote marks at the start of `line`: up to three spaces,
+/// ">", and an optional space, repeated. Also their count.
+fn quote_marks(line: &str) -> (usize, usize) {
+    let (mut at, mut depth) = (0, 0);
+    loop {
+        let rest = &line[at..];
+        let spaces = rest.len() - rest.trim_start_matches(' ').len();
+        if spaces > 3 || !rest[spaces..].starts_with('>') {
+            return (at, depth);
+        }
+        at += spaces + 1;
+        if line[at..].starts_with(' ') {
+            at += 1;
+        }
+        depth += 1;
+    }
+}
+
+fn markdown_blocks(text: &str, chars: &[usize]) -> MarkdownBlocks {
+    use pulldown_cmark::{Alignment, CodeBlockKind, Event, Parser, Tag, TagEnd};
+    let c = |(a, b): (usize, usize)| (chars[a], chars[b]);
+    let mut out = MarkdownBlocks::default();
+    // Open lists: (start number, items so far, index).
+    let mut lists: Vec<(Option<u64>, u64, usize)> = Vec::new();
+    let mut list_count = 0;
+    let mut quote_depth = 0;
+    let mut quote_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut table: Option<MarkdownTable> = None;
+    let mut row: Option<TableRow> = None;
+    for (event, range) in Parser::new_ext(text, MARKDOWN).into_offset_iter() {
+        match event {
+            Event::Start(Tag::List(start)) => {
+                lists.push((start, 0, list_count));
+                list_count += 1;
+            }
+            Event::End(TagEnd::List(_)) => {
+                lists.pop();
+            }
+            Event::Start(Tag::Item) => {
+                let depth = lists.len().saturating_sub(1);
+                let Some((start, count, list)) = lists.last_mut() else { continue };
+                // pulldown-cmark starts the range of an item indented with a
+                // tab at the line break before it.
+                let from = range.start + text[range.start..].len() - text[range.start..].trim_start_matches([' ', '\t', '\r', '\n']).len();
+                let line = line_at(text, from);
+                let item = &text[from..line.1.max(from)];
+                let marker_len = match start {
+                    Some(_) => item.find(['.', ')']).map_or(0, |i| i + 1),
+                    None => 1,
+                };
+                let rest = item.get(marker_len..).unwrap_or("");
+                let spaces = rest.len() - rest.trim_start_matches(' ').len();
+                let marker = (from, from + marker_len.min(item.len()) + spaces.min(4));
+                let kind = match start {
+                    Some(first) => ItemKind::Number { digits: c((from, from + marker_len.saturating_sub(1))), sent: *first + *count },
+                    None => ItemKind::Bullet,
+                };
+                *count += 1;
+                let end = range.end - text[range.start..range.end].len() + text[range.start..range.end].trim_end_matches(['\n', '\r']).len();
+                out.items.push(ListItem {
+                    line: c(line),
+                    marker: c(marker),
+                    depth,
+                    kind,
+                    list: *list,
+                    end: chars[end],
+                });
+            }
+            Event::TaskListMarker(checked) => {
+                if let Some(item) = out.items.last_mut()
+                    && item.kind == ItemKind::Bullet
+                {
+                    let after = &text[range.end..];
+                    let spaces = after.len() - after.trim_start_matches(' ').len();
+                    item.kind = ItemKind::Task { checked, mark: chars[range.start + 1] };
+                    item.marker.1 = chars[range.end + spaces.min(1)];
+                }
+            }
+            Event::Start(Tag::BlockQuote(_)) => {
+                if quote_depth == 0 {
+                    quote_ranges.push((range.start, range.end));
+                }
+                quote_depth += 1;
+            }
+            Event::End(TagEnd::BlockQuote(_)) => quote_depth -= 1,
+            Event::Start(Tag::CodeBlock(kind)) => {
+                let first = line_at(text, range.start);
+                // A fenced block left open runs to the end of the text, its
+                // empty last line included, so a line started under its
+                // code is drawn as code.
+                let open_to_end = matches!(kind, CodeBlockKind::Fenced(_)) && range.end == text.len() && text.ends_with('\n');
+                let last = match open_to_end {
+                    true => (text.len(), text.len()),
+                    false => line_at(text, range.end.saturating_sub(1).max(range.start)),
+                };
+                let mut fences = Vec::new();
+                if let CodeBlockKind::Fenced(_) = kind {
+                    fences.push(c(first));
+                    let close = text[last.0..last.1].trim_start();
+                    if last != first && (close.starts_with("```") || close.starts_with("~~~")) {
+                        fences.push(c(last));
+                    }
+                }
+                out.code.push(CodeBlock { lines: c((first.0, last.1)), fences });
+            }
+            Event::Rule => out.rules.push(c(line_at(text, range.start))),
+            Event::Start(Tag::Table(aligns)) => {
+                let aligns = aligns
+                    .iter()
+                    .map(|a| match a {
+                        Alignment::None => Align::None,
+                        Alignment::Left => Align::Left,
+                        Alignment::Center => Align::Center,
+                        Alignment::Right => Align::Right,
+                    })
+                    .collect();
+                table = Some(MarkdownTable { aligns, rows: Vec::new(), delimiter: (0, 0) });
+            }
+            Event::Start(Tag::TableHead | Tag::TableRow) => {
+                row = Some(TableRow { line: c(line_at(text, range.start)), cells: Vec::new() });
+            }
+            Event::Start(Tag::TableCell) => {
+                let span = &text[range.clone()];
+                let lead = span.len() - span.trim_start().len();
+                let trimmed = span.trim();
+                let pipe = |at: usize| (text.as_bytes().get(at) == Some(&b'|')).then(|| chars[at]);
+                if let Some(r) = row.as_mut() {
+                    r.cells.push(TableCell {
+                        span: c((range.start, range.end)),
+                        text: c((range.start + lead, range.start + lead + trimmed.len())),
+                        before: range.start.checked_sub(1).and_then(pipe),
+                        after: pipe(range.end),
+                    });
+                }
+            }
+            Event::End(TagEnd::TableHead | TagEnd::TableRow) => {
+                if let (Some(t), Some(r)) = (table.as_mut(), row.take()) {
+                    t.rows.push(r);
+                }
+            }
+            Event::End(TagEnd::Table) => {
+                if let Some(mut t) = table.take() {
+                    // The delimiter row is the line after the header's.
+                    if let Some(head) = t.rows.first() {
+                        let at = chars.iter().position(|&n| n == head.line.1).unwrap_or(0);
+                        if at < text.len() {
+                            t.delimiter = c(line_at(text, at + 1));
+                        }
+                    }
+                    out.tables.push(t);
+                }
+            }
+            _ => {}
+        }
+    }
+    for (start, end) in quote_ranges {
+        let mut depth = 0;
+        let mut at = start;
+        while at < end {
+            let line = line_at(text, at);
+            let (marks, n) = quote_marks(&text[line.0..line.1]);
+            // A line without marks continues the quote at its depth.
+            if n > 0 {
+                depth = n;
+            }
+            if depth > 0 {
+                out.quotes.push(QuoteLine { line: c(line), depth, marker: c((line.0, line.0 + marks)) });
+            }
+            at = line.1 + 1;
         }
     }
     out
@@ -1385,9 +1788,143 @@ mod tests {
         assert_eq!(styles("# Title\n\nbody"), vec![(0, 7, StyleKind::Heading(1))]);
         assert_eq!(marks("# Title\n\nbody"), vec![(0, 2)]);
         assert_eq!(marks("## Closed ##\n"), vec![(0, 3), (9, 12)]);
-        // A Setext heading is styled; its underline stays.
+        // A Setext heading's underline hides, shown with the cursor on
+        // either line.
         assert_eq!(styles("Title\n===\n"), vec![(0, 9, StyleKind::Heading(1))]);
-        assert!(marks("Title\n===\n").is_empty());
+        let l = markdown_layout("Title\n===\n");
+        assert_eq!((l.marks[0].start, l.marks[0].end, l.marks[0].ranges.clone()), (0, 9, vec![(6, 9)]));
+        assert_eq!(marks("Two\nlines\n---\n"), vec![(10, 13)]);
+    }
+
+    #[test]
+    fn layout_reference_links() {
+        let text = "See [docs][1] and [1][].\n\n[1]: https://a.example\n[1]: https://b.example \"T\"\n";
+        let l = markdown_layout(text);
+        assert_eq!(l.definitions, vec![(26, 48), (49, 75)]);
+        let def = (26, 48);
+        assert_eq!(l.references, vec![Reference { link: (4, 13), definition: def }, Reference { link: (18, 23), definition: def }]);
+        // The "[]" of "[1][]" hides with the bracket before it.
+        assert!(marks(text).contains(&(20, 23)));
+        // A definition's title may be on the next line; under text with no
+        // blank line, "[x]: y" is text.
+        let l = markdown_layout("[a]: /u\n  \"Title\"\n\n[a]\n");
+        assert_eq!(l.definitions, vec![(0, 17)]);
+        assert!(markdown_layout("text\n[a]: /u\n").definitions.is_empty());
+        // Inside a quote.
+        assert_eq!(markdown_layout("> [q]: /u\n\n[q]\n").references[0].definition, (2, 9));
+    }
+
+    #[test]
+    fn layout_escapes() {
+        assert_eq!(marks(r"\*not\* \# x"), vec![(0, 1), (5, 6), (8, 9)]);
+        // An escaped backslash hides the first; the second is text.
+        assert_eq!(marks(r"a\\*b"), vec![(1, 2)]);
+        // Inside emphasis, the opening mark's range takes in the escape.
+        assert_eq!(marks(r"*\*x*"), vec![(1, 2), (0, 2), (4, 5)]);
+        // A hard break's backslash; a backslash before a letter is text.
+        assert_eq!(marks("a\\\nb"), vec![(1, 2)]);
+        assert!(marks(r"C:\Users").is_empty());
+        assert!(marks(r"`a\*`").iter().all(|r| *r != (2, 3)));
+    }
+
+    const BLOCKS: &str = "- one\n  - nested\n- [ ] task\n- [x] done\n\n3. three\n1) x\n\n> quote\nlazy\n> > deep\n\n```rs\ncode\n```\n\n---\n\n| A | B |\n|:--|--:|\n| a | b |\nx | y\n";
+
+    #[test]
+    fn layout_lists() {
+        let b = markdown_layout(BLOCKS).blocks;
+        let items: Vec<_> = b.items.iter().map(|i| (i.line, i.marker, i.depth, i.kind, i.list, i.end)).collect();
+        assert_eq!(
+            items,
+            vec![
+                ((0, 5), (0, 2), 0, ItemKind::Bullet, 0, 16),
+                ((6, 16), (8, 10), 1, ItemKind::Bullet, 1, 16),
+                ((17, 27), (17, 23), 0, ItemKind::Task { checked: false, mark: 20 }, 0, 27),
+                ((28, 38), (28, 34), 0, ItemKind::Task { checked: true, mark: 31 }, 0, 38),
+                ((40, 48), (40, 43), 0, ItemKind::Number { digits: (40, 41), sent: 3 }, 2, 48),
+                ((49, 53), (49, 52), 0, ItemKind::Number { digits: (49, 50), sent: 1 }, 3, 53),
+            ]
+        );
+    }
+
+    #[test]
+    fn layout_tab_indented_items() {
+        for text in ["* b\n\t*", "* b\n\t* ", "* b\n\t* b", "1. a\n\t1.", "1. a\n\t1. b"] {
+            markdown_layout(text);
+        }
+        let b = markdown_layout("* b\n\t* c").blocks;
+        let items: Vec<_> = b.items.iter().map(|i| (i.line, i.marker, i.depth)).collect();
+        assert_eq!(items, vec![((0, 3), (0, 2), 0), ((4, 8), (5, 7), 1)]);
+    }
+
+    #[test]
+    fn layout_open_code_block_keeps_new_line() {
+        let code = |text: &str| markdown_layout(text).blocks.code;
+        assert_eq!(code("```\nfoo\n"), vec![CodeBlock { lines: (0, 8), fences: vec![(0, 3)] }]);
+        assert_eq!(code("```\n"), vec![CodeBlock { lines: (0, 4), fences: vec![(0, 3)] }]);
+        // Closed, the block ends at its fence.
+        assert_eq!(code("```\nfoo\n```\n"), vec![CodeBlock { lines: (0, 11), fences: vec![(0, 3), (8, 11)] }]);
+    }
+
+    #[test]
+    fn layout_quotes_code_rules() {
+        let b = markdown_layout(BLOCKS).blocks;
+        let quotes: Vec<_> = b.quotes.iter().map(|q| (q.line, q.depth, q.marker)).collect();
+        assert_eq!(quotes, vec![((55, 62), 1, (55, 57)), ((63, 67), 1, (63, 63)), ((68, 76), 2, (68, 72))]);
+        assert_eq!(b.code, vec![CodeBlock { lines: (78, 92), fences: vec![(78, 83), (89, 92)] }]);
+        assert_eq!(b.rules, vec![(94, 97)]);
+    }
+
+    #[test]
+    fn layout_tables() {
+        let b = markdown_layout(BLOCKS).blocks;
+        let t = &b.tables[0];
+        assert_eq!(t.aligns, vec![Align::Left, Align::Right]);
+        assert_eq!(t.delimiter, (109, 118));
+        let lines: Vec<_> = t.rows.iter().map(|r| r.line).collect();
+        assert_eq!(lines, vec![(99, 108), (119, 128), (129, 134)]);
+        assert_eq!(
+            t.rows[0].cells[0],
+            TableCell { span: (100, 103), text: (101, 102), before: Some(99), after: Some(103) }
+        );
+        // A row written without outer pipes.
+        let last = &t.rows[2].cells;
+        assert_eq!((last[0].text, last[0].before, last[0].after), ((129, 130), None, Some(131)));
+        assert_eq!((last[1].text, last[1].before, last[1].after), ((133, 134), Some(131), None));
+    }
+
+    #[test]
+    fn renumbers_lists() {
+        let text = "1. a\n1. b\n1. c\n\n- x\n";
+        let b = markdown_layout(text).blocks;
+        assert_eq!(renumbering(text, &b, 0), vec![(5, 6, "2".into()), (10, 11, "3".into())]);
+        let text = "3) a\n7) b\n";
+        assert_eq!(renumbering(text, &markdown_layout(text).blocks, 0), vec![(5, 6, "4".into())]);
+        assert!(renumbering(BLOCKS, &markdown_layout(BLOCKS).blocks, 2).is_empty());
+    }
+
+    #[test]
+    fn detabs_lists() {
+        let detab = |text: &str, list| detabbing(text, &markdown_layout(text).blocks, list);
+        assert_eq!(detab("- a\n\t- b\n", 1), vec![(4, 5, "    ".into())]);
+        assert_eq!(detab("- a\n  \t- b\n", 1), vec![(4, 7, "    ".into())]);
+        assert_eq!(detab("- a\n  - b\n", 1), vec![]);
+        // The spaces give the same structure.
+        let depths = |text: &str| markdown_layout(text).blocks.items.iter().map(|i| i.depth).collect::<Vec<_>>();
+        for (tabbed, spaced) in [("- a\n\t- b\n", "- a\n    - b\n"), ("1. a\n \t- b\n", "1. a\n    - b\n")] {
+            assert_eq!(depths(tabbed), depths(spaced));
+        }
+        assert!(detab("> - a\n>\t- b\n", 1).is_empty());
+    }
+
+    #[test]
+    fn layout_link_styles() {
+        assert_eq!(styles("[text](https://example.org)"), vec![(1, 5, StyleKind::Link { relative: false })]);
+        assert_eq!(styles("[text](example.org)"), vec![(1, 5, StyleKind::Link { relative: true })]);
+        assert_eq!(styles("[a](mailto:a@example.org) <b@example.org>"), vec![
+            (1, 2, StyleKind::Link { relative: false }),
+            (27, 40, StyleKind::Link { relative: false }),
+        ]);
+        assert!(has_scheme("cid:x") && !has_scheme("example.org/a:b") && !has_scheme("1x:y"));
     }
 
     #[test]

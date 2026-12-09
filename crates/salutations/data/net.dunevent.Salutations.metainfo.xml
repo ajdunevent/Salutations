@@ -70,15 +70,17 @@
   </screenshots>
 
   <releases>
+    <release version="0.7.1" date="2026-12-08">
+      <description>
+        <p>More Markdown shows formatted as you write. List items get bullets, task items get boxes you can tick with a click, quotes get a bar and dimmed text as in the message view, code blocks get a box, and rules become lines. Tables line up in a grid; one wider than the window scrolls the message sideways. Numbered lists are renumbered as they will be sent once the cursor leaves an item, and tabs before list markers become spaces. Code fences, Setext heading underlines, and escaping backslashes hide too, and show while the cursor is in their code block or heading. Link reference definitions are dimmed; with the cursor in one, or in a link that uses it, the definition and its links are highlighted together. On the cursor's line the Markdown shows as typed, and a list marker or heading underline still being typed is left alone until it is clear what it is. A new line under a list item starts where the item's text does, and stays there while the next item's number or bullet is typed.</p>
+        <p>Markdown takes the colors of a message rather than of a code editor: headings, list numbers, and code in the text's color, and links underlined in the accent color, or in a warning color when the address does not start with a scheme such as https, which mail programs need to open it.</p>
+      </description>
+    </release>
     <release version="0.7.0" date="2026-12-08">
       <description>
         <p>Markdown shows formatted as you write: headings take their size, and the marks for bold, italics, strikethrough, code, links, and headings show only where the cursor is. Preferences can show them everywhere.</p>
         <p>Sending a message without a subject asks first.</p>
         <p>The signing key is chosen from a list that shows each key's type, dates, and ID. A reminder shows when an account's key expires soon; how soon is set per account, and each expiration can be silenced. An expired or revoked key works as no key: messages are not signed or encrypted with it and it is not shared, and the composer says so. Expired and revoked keys of recipients count as missing.</p>
-      </description>
-    </release>
-    <release version="0.6.2" date="2026-12-08">
-      <description>
         <p>Signatures by revoked keys are flagged. A key revoked as compromised, or without a reason, is never trusted; for a key retired or replaced, the message shows the retirement date and whether it was sent before then. The signer's name shows again for such keys, instead of "an unknown signer".</p>
       </description>
     </release>

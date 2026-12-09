@@ -139,7 +139,7 @@ pub struct Composer {
     subject: gtk::Entry,
     buffer: sourceview5::Buffer,
     view: sourceview5::View,
-    marks: crate::markdown_marks::MarkdownMarks,
+    marks: Rc<crate::markdown_marks::MarkdownMarks>,
     format: gio::SimpleAction,
     format_button: gtk::MenuButton,
     /// The format the editor shows, which a change of format converts from.
@@ -318,8 +318,9 @@ impl Composer {
                 }
             });
         }
-        let marks = crate::markdown_marks::MarkdownMarks::new(&buffer);
-        let view = sourceview5::View::with_buffer(&buffer);
+        let compose_view = crate::compose_view::ComposeView::with_buffer(&buffer);
+        let marks = crate::markdown_marks::MarkdownMarks::new(&compose_view);
+        let view: sourceview5::View = compose_view.upcast();
         view.set_wrap_mode(gtk::WrapMode::WordChar);
         view.set_vexpand(true);
         view.set_top_margin(12);
@@ -414,7 +415,8 @@ impl Composer {
         column.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         column.append(&view);
         let scroller = gtk::ScrolledWindow::builder()
-            .hscrollbar_policy(gtk::PolicyType::Never)
+            // A table wider than the window scrolls the message sideways.
+            .hscrollbar_policy(gtk::PolicyType::Automatic)
             .vexpand(true)
             .child(&column)
             .build();

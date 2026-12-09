@@ -5,3 +5,5 @@
 /.no-sync
 # The working spec, kept beside the code but not published.
 /data/spec.md
+# A copy at the top level, as committed once by mistake.
+/spec.md
