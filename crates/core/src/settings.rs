@@ -174,8 +174,9 @@ macro_rules! keyed {
 keyed!(AttachKey, Always => "always", WhenProtected => "when-protected", Never => "never");
 keyed!(ImportKeys, Always => "always", Prompt => "prompt", Never => "never");
 
-/// The default keyserver for looking up recipients' keys.
-pub const DEFAULT_KEYSERVER: &str = "hkps://keys.openpgp.org";
+/// The keyservers recipients' keys are looked up on, in order. Both
+/// publish an address only after its owner confirms it.
+pub const DEFAULT_KEYSERVERS: [&str; 2] = ["hkps://keys.openpgp.org", "hkps://keys.mailvelope.com"];
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
@@ -255,7 +256,8 @@ pub struct Settings {
     /// INBOX only.
     pub notify_folders: std::collections::BTreeMap<String, Vec<String>>,
     pub import_keys: ImportKeys,
-    pub keyserver: String,
+    /// Tried in order after the recipient's WKD; empty for WKD alone.
+    pub keyservers: Vec<String>,
 }
 
 impl Default for Settings {
@@ -295,7 +297,7 @@ impl Default for Settings {
             sync: Default::default(),
             notify_folders: Default::default(),
             import_keys: ImportKeys::Prompt,
-            keyserver: DEFAULT_KEYSERVER.to_string(),
+            keyservers: DEFAULT_KEYSERVERS.map(String::from).to_vec(),
         }
     }
 }
@@ -442,10 +444,8 @@ impl Settings {
         if let Some(v) = kf.string(CRYPTO, "import-keys").ok().and_then(|s| ImportKeys::from_key(&s)) {
             s.import_keys = v;
         }
-        if let Ok(v) = kf.string(CRYPTO, "keyserver")
-            && !v.trim().is_empty()
-        {
-            s.keyserver = v.to_string();
+        if let Some(list) = keyservers_from(&kf) {
+            s.keyservers = list;
         }
         s
     }
@@ -520,7 +520,7 @@ impl Settings {
             kf.set_value(&format!("{FOLDERS}{uid}"), "notify", &raw_list(list));
         }
         kf.set_string(CRYPTO, "import-keys", self.import_keys.key());
-        kf.set_string(CRYPTO, "keyserver", &self.keyserver);
+        kf.set_value(CRYPTO, "keyservers", &raw_list(&self.keyservers));
         let p = path();
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -576,6 +576,45 @@ pub(crate) fn raw_list(items: &[String]) -> String {
         .iter()
         .map(|i| format!("{};", i.replace('\\', "\\\\").replace(';', "\\;").replace('\t', "\\t").replace('\n', "\\n")))
         .collect()
+}
+
+/// The keyserver list in `kf`, or None for the defaults. Before 0.7.2 one
+/// server was kept, under "keyserver"; one other than the old default
+/// becomes the whole list.
+fn keyservers_from(kf: &glib::KeyFile) -> Option<Vec<String>> {
+    if let Ok(list) = kf.string_list(CRYPTO, "keyservers") {
+        return Some(list.iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect());
+    }
+    let old = kf.string(CRYPTO, "keyserver").ok()?;
+    let old = old.trim();
+    (!old.is_empty() && old != DEFAULT_KEYSERVERS[0]).then(|| vec![old.to_string()])
+}
+
+#[cfg(test)]
+mod keyserver_tests {
+    use super::*;
+
+    fn read(ini: &str) -> Option<Vec<String>> {
+        let kf = glib::KeyFile::new();
+        kf.load_from_data(ini, glib::KeyFileFlags::NONE).expect("parses");
+        keyservers_from(&kf)
+    }
+
+    #[test]
+    fn keyserver_list() {
+        let group = format!("[{CRYPTO}]\n");
+        assert_eq!(read(&format!("{group}keyservers=hkps://a.example;hkps://b.example;\n")), Some(vec!["hkps://a.example".into(), "hkps://b.example".into()]));
+        // Emptied in Preferences: WKD alone.
+        assert_eq!(read(&format!("{group}keyservers=\n")), Some(vec![]));
+        // The single server kept before 0.7.2.
+        assert_eq!(read(&format!("{group}keyserver=hkps://keyserver.ubuntu.com\n")), Some(vec!["hkps://keyserver.ubuntu.com".into()]));
+        assert_eq!(read(&format!("{group}keyserver=hkps://keys.openpgp.org\n")), None);
+        assert_eq!(read(&group), None);
+        // What is saved reads back.
+        let kf = glib::KeyFile::new();
+        kf.set_value(CRYPTO, "keyservers", &raw_list(&[]));
+        assert_eq!(keyservers_from(&kf), Some(vec![]));
+    }
 }
 
 #[cfg(test)]

@@ -825,8 +825,8 @@ impl Window {
                 b.set_label("Looking up…");
                 let (this, d, fill, statuses, b) = (this.clone(), d.clone(), fill.clone(), statuses.clone(), b.clone());
                 glib::spawn_future_local(async move {
-                    let keyserver = Settings::get().keyserver;
-                    let found = this.find_keys(&missing, &keyserver).await;
+                    let keyservers = Settings::get().keyservers;
+                    let found = this.find_keys(&missing, &keyservers).await;
                     b.set_label("_Look up missing keys");
                     b.set_sensitive(true);
                     let refresh = {
@@ -999,12 +999,12 @@ impl Window {
         .and_then(|h| h.0)
     }
 
-    /// Looks the addresses' keys up by WKD and on the keyserver: (address,
+    /// Looks the addresses' keys up by WKD and on the keyservers: (address,
     /// key data, fingerprint, user IDs) of each key found.
-    async fn find_keys(&self, missing: &[String], keyserver: &str) -> Vec<(String, Vec<u8>, String, Vec<String>)> {
+    async fn find_keys(&self, missing: &[String], keyservers: &[String]) -> Vec<(String, Vec<u8>, String, Vec<String>)> {
         let mut found = Vec::new();
         for addr in missing {
-            let Some(data) = crypto::lookup(addr, keyserver).await else { continue };
+            let Some(data) = crypto::lookup(addr, keyservers).await else { continue };
             let (ctx, d) = (self.gpg.clone(), data.clone());
             let infos = gio::spawn_blocking(move || ctx.key_data_info_sync(&d).unwrap_or_default()).await.unwrap_or_default();
             if let Some(k) = infos.into_iter().find(|k| crypto::key_has_address(k, addr)) {

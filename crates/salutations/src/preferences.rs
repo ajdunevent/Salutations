@@ -5,7 +5,7 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use salutations_core::edataserver::SourceRegistry;
 use salutations_core::offline::{self, Download, OfflineSync, Refresh, TimeUnit, Window as AgeWindow};
-use salutations_core::crypto::{KeyState, OwnKey};
+use salutations_core::crypto::{self, KeyState, OwnKey};
 use salutations_core::{Account, Settings};
 
 pub use crate::folder_prefs::FolderHooks;
@@ -388,14 +388,9 @@ pub fn show(
             salutations_core::ImportKeys::Never => 2,
         })
         .build();
-    let keyserver = adw::EntryRow::builder()
-        .title("Keyserver")
-        .text(&settings.keyserver)
-        .show_apply_button(true)
-        .build();
     let crypto_group = adw::PreferencesGroup::builder().title("Encryption").build();
     crypto_group.add(&import);
-    crypto_group.add(&keyserver);
+    crypto_group.add(&keyservers_row());
     let bimi = adw::SwitchRow::builder()
         .title("Brand logos (BIMI)")
         .subtitle("For senders that pass verification; the logo comes from the sender's own server")
@@ -504,13 +499,6 @@ pub fn show(
             _ => salutations_core::ImportKeys::Never,
         };
         s(&|st: &mut Settings| st.import_keys = v);
-    });
-    let s = save.clone();
-    keyserver.connect_apply(move |row| {
-        let text = row.text().trim().to_string();
-        let v = if text.is_empty() { salutations_core::DEFAULT_KEYSERVER.to_string() } else { text };
-        row.set_text(&v);
-        s(&|st: &mut Settings| st.keyserver = v.clone());
     });
     let s = save.clone();
     limit.connect(
@@ -1486,6 +1474,107 @@ fn receiving_group(registry: &SourceRegistry, entry: AccountEntry, title: &str, 
     group
 }
 
+/// The keyservers, in lookup order, each editable in place with buttons to
+/// move it up or down and remove it, and a row to add one. Collapsed, the
+/// row lists them.
+fn keyservers_row() -> adw::ExpanderRow {
+    let expander = adw::ExpanderRow::builder().title("Keyservers").build();
+    let add = adw::EntryRow::builder().title("Add a keyserver").show_apply_button(true).build();
+    let rows: Rc<RefCell<Vec<gtk::Widget>>> = Rc::default();
+    let refill: Refill = Rc::default();
+    // Saves `list` and rebuilds the rows, after the handler that changed it
+    // returns: removing a row from inside its handler is unsafe.
+    let store = {
+        let refill = refill.clone();
+        Rc::new(move |list: Vec<String>| {
+            let mut settings = Settings::get();
+            settings.keyservers = list;
+            if let Err(e) = settings.save() {
+                glib::g_warning!("salutations", "Could not save settings: {}", e);
+            }
+            let f = refill.borrow().clone();
+            if let Some(f) = f {
+                glib::idle_add_local_once(move || f());
+            }
+        })
+    };
+    let fill = {
+        let (expander, add, rows, store) = (expander.clone(), add.clone(), rows.clone(), store.clone());
+        Rc::new(move || {
+            for r in rows.borrow_mut().drain(..) {
+                expander.remove(&r);
+            }
+            if add.parent().is_some() {
+                expander.remove(&add);
+            }
+            let list = Settings::get().keyservers;
+            let labels: Vec<&str> = list.iter().map(|k| crypto::keyserver_label(k)).collect();
+            expander.set_subtitle(&if labels.is_empty() { "None, WKD only".to_string() } else { glib::markup_escape_text(&labels.join(", ")).to_string() });
+            for (i, server) in list.iter().enumerate() {
+                let row = adw::EntryRow::builder().text(server).show_apply_button(true).build();
+                let button = |icon: &str, tip: &str, sensitive: bool| {
+                    gtk::Button::builder()
+                        .icon_name(icon)
+                        .tooltip_text(tip)
+                        .sensitive(sensitive)
+                        .valign(gtk::Align::Center)
+                        .css_classes(["flat"])
+                        .build()
+                };
+                let up = button("go-up-symbolic", "Move up", i > 0);
+                let down = button("go-down-symbolic", "Move down", i + 1 < list.len());
+                let remove = button("edit-delete-symbolic", "Remove", true);
+                let changed = |change: fn(&mut Vec<String>, usize)| {
+                    let (list, store) = (list.clone(), store.clone());
+                    move |_: &gtk::Button| {
+                        let mut list = list.clone();
+                        change(&mut list, i);
+                        store(list);
+                    }
+                };
+                up.connect_clicked(changed(|l, i| l.swap(i - 1, i)));
+                down.connect_clicked(changed(|l, i| l.swap(i, i + 1)));
+                remove.connect_clicked(changed(|l, i| {
+                    l.remove(i);
+                }));
+                {
+                    let (list, store) = (list.clone(), store.clone());
+                    // Cleared, the server is removed; changed to another in
+                    // the list, the copy goes.
+                    row.connect_apply(move |row| {
+                        let mut list = list.clone();
+                        match crypto::keyserver_address(&row.text()) {
+                            Some(new) if !list.iter().enumerate().any(|(j, k)| j != i && *k == new) => list[i] = new,
+                            _ => {
+                                list.remove(i);
+                            }
+                        }
+                        store(list);
+                    });
+                }
+                for b in [&up, &down, &remove] {
+                    row.add_suffix(b);
+                }
+                expander.add_row(&row);
+                rows.borrow_mut().push(row.upcast());
+            }
+            expander.add_row(&add);
+        })
+    };
+    *refill.borrow_mut() = Some(fill.clone());
+    fill();
+    add.connect_apply(move |row| {
+        let Some(new) = crypto::keyserver_address(&row.text()) else { return };
+        let mut list = Settings::get().keyservers;
+        if !list.contains(&new) {
+            list.push(new);
+        }
+        row.set_text("");
+        store(list);
+    });
+    expander
+}
+
 /// Senders and domains whose remote content is always shown, each with a
 /// remove button, and Remove All, which also forgets the messages allowed
 /// one at a time.
@@ -1596,5 +1685,82 @@ mod tests {
         assert_eq!(dialog_height(700), 685);
         assert_eq!(dialog_height(720), 685);
         assert_eq!(dialog_height(800), 760);
+    }
+
+    /// Needs a display. Settings go to a temporary folder.
+    #[test]
+    #[ignore]
+    fn keyserver_list_edits() {
+        let dir = std::env::temp_dir().join(format!("salutations-keyservers-{}", std::process::id()));
+        // SAFETY: set before any thread reads the environment.
+        unsafe { std::env::set_var("XDG_CONFIG_HOME", &dir) };
+        gtk::init().expect("a display");
+        assert!(salutations_core::settings::path().starts_with(&dir));
+        let settle = || while glib::MainContext::default().iteration(false) {};
+        let row = keyservers_row();
+        let window = gtk::Window::new();
+        let list = gtk::ListBox::new();
+        list.append(&row);
+        window.set_child(Some(&list));
+        window.present();
+        row.set_expanded(true);
+        settle();
+        let servers = || Settings::get().keyservers;
+        assert_eq!(servers(), vec!["hkps://keys.openpgp.org", "hkps://keys.mailvelope.com"]);
+        assert_eq!(row.subtitle(), "keys.openpgp.org, keys.mailvelope.com");
+        // Widgets of a type under `w`, in order.
+        fn under<T: IsA<gtk::Widget>>(w: &gtk::Widget, out: &mut Vec<T>) {
+            let mut c = w.first_child();
+            while let Some(child) = c {
+                c = child.next_sibling();
+                match child.clone().downcast::<T>() {
+                    Ok(t) => out.push(t),
+                    Err(child) => under(&child, out),
+                }
+            }
+        }
+        let entries = || {
+            let mut out: Vec<adw::EntryRow> = Vec::new();
+            under(row.upcast_ref(), &mut out);
+            out
+        };
+        // Up, down, and remove.
+        let buttons = |e: &adw::EntryRow| {
+            let mut out: Vec<gtk::Button> = Vec::new();
+            under(e.upcast_ref(), &mut out);
+            out.retain(|b| b.icon_name().is_some_and(|i| i.starts_with("go-") || i.starts_with("edit-delete")));
+            out
+        };
+        let rows = entries();
+        assert_eq!(rows.len(), 3, "two servers and the add row");
+        let first = buttons(&rows[0]);
+        assert_eq!(first.len(), 3);
+        assert!(!first[0].is_sensitive() && first[1].is_sensitive(), "the first cannot move up");
+        // Down on the first swaps them.
+        first[1].emit_clicked();
+        settle();
+        assert_eq!(servers(), vec!["hkps://keys.mailvelope.com", "hkps://keys.openpgp.org"]);
+        // Added without a scheme: hkps.
+        let rows = entries();
+        rows[2].set_text("keyserver.ubuntu.com");
+        rows[2].emit_by_name::<()>("apply", &[]);
+        settle();
+        assert_eq!(servers()[2], "hkps://keyserver.ubuntu.com");
+        assert_eq!(row.subtitle(), "keys.mailvelope.com, keys.openpgp.org, keyserver.ubuntu.com");
+        // Edited to a copy of another: the copy goes.
+        let rows = entries();
+        rows[2].set_text("keys.openpgp.org");
+        rows[2].emit_by_name::<()>("apply", &[]);
+        settle();
+        assert_eq!(servers(), vec!["hkps://keys.mailvelope.com", "hkps://keys.openpgp.org"]);
+        // Removed, all of them: WKD only.
+        for _ in 0..2 {
+            buttons(&entries()[0])[2].emit_clicked();
+            settle();
+        }
+        assert!(servers().is_empty());
+        assert_eq!(row.subtitle(), "None, WKD only");
+        window.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -36,7 +36,7 @@ use std::path::PathBuf;
 pub use accounts::{Account, mail_accounts, watch_mail_accounts};
 pub use render::{Address, Rendered};
 pub use session::{Role, Session, SpecialFolders};
-pub use settings::{AttachKey, ComposePrefs, DEFAULT_KEYSERVER, ImportKeys, Settings, SyncPrefs};
+pub use settings::{AttachKey, ComposePrefs, DEFAULT_KEYSERVERS, ImportKeys, Settings, SyncPrefs};
 
 pub use camel;
 pub use edataserver;

@@ -940,10 +940,26 @@ pub fn keyserver_url(keyserver: &str, email: &str) -> String {
     format!("{base}/pks/lookup?op=get&options=mr&search={q}")
 }
 
-/// The public key for `email` from its WKD, else from `keyserver`; None
-/// when neither has one.
-pub async fn lookup(email: &str, keyserver: &str) -> Option<Vec<u8>> {
-    for url in wkd_urls(email).into_iter().chain(std::iter::once(keyserver_url(keyserver, email))) {
+/// A keyserver as typed in Preferences, with "hkps://" when it has no
+/// scheme; None when blank.
+pub fn keyserver_address(typed: &str) -> Option<String> {
+    let typed = typed.trim().trim_end_matches('/');
+    match typed {
+        "" => None,
+        t if t.contains("://") => Some(t.to_string()),
+        t => Some(format!("hkps://{t}")),
+    }
+}
+
+/// A keyserver for showing in a list: its host when it uses "hkps://".
+pub fn keyserver_label(address: &str) -> &str {
+    address.strip_prefix("hkps://").unwrap_or(address)
+}
+
+/// The public key for `email` from its WKD, else from the first of
+/// `keyservers` that has one; None when none does.
+pub async fn lookup(email: &str, keyservers: &[String]) -> Option<Vec<u8>> {
+    for url in wkd_urls(email).into_iter().chain(keyservers.iter().map(|k| keyserver_url(k, email))) {
         if let Ok(data) = crate::remote::fetch_bytes(&url, 512 * 1024).await
             && !data.is_empty()
         {
@@ -965,6 +981,15 @@ mod tests {
             wkd_urls("Joe.Doe@Example.ORG")[1],
             "https://example.org/.well-known/openpgpkey/hu/iy9q119eutrkn8s1mk4r39qejnbu3n5q?l=Joe.Doe"
         );
+    }
+
+    #[test]
+    fn keyserver_addresses() {
+        assert_eq!(keyserver_address(" keys.example.org/ ").as_deref(), Some("hkps://keys.example.org"));
+        assert_eq!(keyserver_address("hkp://keys.example.org").as_deref(), Some("hkp://keys.example.org"));
+        assert_eq!(keyserver_address("  "), None);
+        assert_eq!(keyserver_label("hkps://keys.example.org"), "keys.example.org");
+        assert_eq!(keyserver_label("hkp://keys.example.org"), "hkp://keys.example.org");
     }
 
     #[test]
