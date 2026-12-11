@@ -1,4 +1,5 @@
 mod background;
+mod bionic_tls;
 mod clock;
 mod compose_view;
 mod composer;
@@ -45,6 +46,7 @@ use salutations_core::edataserver::SourceRegistry;
 /// The window process, started by the background process (the
 /// `salutations` command), which it talks to over a private connection.
 fn main() -> glib::ExitCode {
+    bionic_tls::reserve();
     debug::init();
     gio::resources_register_include!("salutations.gresource").expect("bundled resources");
     if let Err(e) = salutations_core::init_window() {
