@@ -152,6 +152,8 @@ pub struct Special {
     pub junk: String,
     pub archive: String,
     pub chosen: u32,
+    /// [`crate::SpecialFolders::detected`], in its order.
+    pub detected: Vec<String>,
 }
 
 impl Special {
@@ -167,6 +169,7 @@ impl Special {
                 junk: o(&s.junk),
                 archive: o(&s.archive),
                 chosen: s.chosen,
+                detected: s.detected.iter().map(o).collect(),
             },
         }
     }
@@ -180,6 +183,7 @@ impl Special {
             junk: o(&self.junk),
             archive: o(&self.archive),
             chosen: self.chosen,
+            detected: std::array::from_fn(|i| self.detected.get(i).and_then(o)),
         })
     }
 }
@@ -244,7 +248,11 @@ pub fn error_name(e: &glib::Error) -> String {
 
 /// Rebuilds the error a remote call failed with, domain and code included.
 pub fn error_from_remote(e: &glib::Error) -> glib::Error {
-    let name = gio::DBusError::remote_error(e).map(|n| n.to_string()).unwrap_or_default();
+    // An error of this side's D-Bus, such as a call timing out, keeps its
+    // kind.
+    let Some(name) = gio::DBusError::remote_error(e).map(|n| n.to_string()) else {
+        return e.clone();
+    };
     let mut stripped = e.clone();
     gio::DBusError::strip_remote_error(&mut stripped);
     let message = stripped.message().to_string();
@@ -264,4 +272,17 @@ pub fn error_from_remote(e: &glib::Error) -> glib::Error {
 /// The variant for no value; D-Bus has no empty tuple.
 pub fn unit() -> glib::Variant {
     false.to_variant()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_errors_keep_their_kind() {
+        let timeout = glib::Error::new(gio::IOErrorEnum::TimedOut, "Timeout was reached");
+        let e = error_from_remote(&timeout);
+        assert!(e.matches(gio::IOErrorEnum::TimedOut));
+        assert_eq!(e.message(), "Timeout was reached");
+    }
 }

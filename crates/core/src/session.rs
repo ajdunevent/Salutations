@@ -266,6 +266,7 @@ impl Session {
             junk: get("Backend:Imapx Backend:real-junk-path:s"),
             trash: get("Backend:Imapx Backend:real-trash-path:s"),
             chosen: 0,
+            detected: Default::default(),
         })
     }
 
@@ -286,6 +287,28 @@ impl Session {
 }
 
 const PRIORITY: i32 = glib::ffi::G_PRIORITY_DEFAULT;
+
+/// Gmail's Sent folder in `nodes`, by its name in any language, when
+/// Camel names none: Camel leaves it out for Gmail, which files sent
+/// messages itself (see [`crate::Account::is_gmail`]). A folder
+/// that has another role is passed over: a few translations are wrong, and
+/// one names Trash.
+pub fn gmail_sent(nodes: &[camel::FolderNode], special: &SpecialFolders) -> Option<String> {
+    fn walk<'a>(nodes: &'a [camel::FolderNode], out: &mut Vec<&'a str>) {
+        for n in nodes {
+            out.push(&n.full_name);
+            walk(&n.children, out);
+        }
+    }
+    let mut names = Vec::new();
+    walk(nodes, &mut names);
+    let taken = [&special.drafts, &special.trash, &special.junk, &special.archive];
+    names
+        .into_iter()
+        .filter(|n| crate::gmail_names::SENT.contains(n))
+        .find(|n| !taken.iter().any(|t| t.as_deref() == Some(*n)))
+        .map(str::to_string)
+}
 
 /// A special-use folder's role.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -326,6 +349,10 @@ pub struct SpecialFolders {
     /// Roles (bits of [`Role`]) the user chose; the server's answer does
     /// not replace them.
     pub chosen: u32,
+    /// Each role's folder as the server and Salutations' own checks give
+    /// it, before the user's choices, indexed by [`Role`]: what
+    /// "Automatic" means.
+    pub detected: [Option<String>; 5],
 }
 
 fn special_path() -> std::path::PathBuf {
@@ -333,6 +360,7 @@ fn special_path() -> std::path::PathBuf {
 }
 
 impl SpecialFolders {
+    /// In [`Role`]'s order.
     const KEYS: [&'static str; 5] = ["sent", "drafts", "archive", "junk", "trash"];
 
     fn fields(&mut self) -> [&mut Option<String>; 5] {
@@ -341,6 +369,7 @@ impl SpecialFolders {
 
     /// The server's answer, keeping the folders the user chose.
     pub fn merged(mut self, saved: Option<&SpecialFolders>) -> SpecialFolders {
+        self.detected = Role::ALL.map(|r| self.get(r).map(str::to_string));
         if let Some(saved) = saved {
             for role in Role::ALL {
                 if saved.chosen & role.bit() != 0 {
@@ -363,14 +392,7 @@ impl SpecialFolders {
 
     /// Gives `role` to `folder` (None: no folder), as the user's choice.
     pub fn set(&mut self, role: Role, folder: Option<String>) {
-        let field = match role {
-            Role::Sent => &mut self.sent,
-            Role::Drafts => &mut self.drafts,
-            Role::Archive => &mut self.archive,
-            Role::Junk => &mut self.junk,
-            Role::Trash => &mut self.trash,
-        };
-        *field = folder;
+        *self.field(role) = folder;
         self.chosen |= role.bit();
     }
 
@@ -379,13 +401,56 @@ impl SpecialFolders {
         Role::ALL.into_iter().find(|r| self.get(*r).is_some_and(|f| f.eq_ignore_ascii_case(folder)))
     }
 
+    /// The role detection gives `folder`, if any.
+    pub fn detected_role_of(&self, folder: &str) -> Option<Role> {
+        Role::ALL.into_iter().find(|r| self.detected[*r as usize].as_deref().is_some_and(|f| f.eq_ignore_ascii_case(folder)))
+    }
+
+    /// The roles whose choice concerns `folder`: chosen for it, or taken
+    /// from it when detection gives it to `folder`.
+    fn chosen_about(&self, folder: &str) -> Vec<Role> {
+        let is = |f: Option<&str>| f.is_some_and(|f| f.eq_ignore_ascii_case(folder));
+        Role::ALL
+            .into_iter()
+            .filter(|r| self.chosen & r.bit() != 0 && (is(self.get(*r)) || is(self.detected[*r as usize].as_deref())))
+            .collect()
+    }
+
+    /// Whether `folder`'s role is the user's choice.
+    pub fn is_chosen(&self, folder: &str) -> bool {
+        !self.chosen_about(folder).is_empty()
+    }
+
+    /// Gives `folder` back to detection: each choice concerning it is
+    /// dropped, and its role takes detection's folder, which may take the
+    /// role from a folder the user chose.
+    pub fn automatic(&mut self, folder: &str) {
+        for role in self.chosen_about(folder) {
+            self.chosen &= !role.bit();
+            let detected = self.detected[role as usize].clone();
+            *self.field(role) = detected;
+        }
+    }
+
+    fn field(&mut self, role: Role) -> &mut Option<String> {
+        match role {
+            Role::Sent => &mut self.sent,
+            Role::Drafts => &mut self.drafts,
+            Role::Archive => &mut self.archive,
+            Role::Junk => &mut self.junk,
+            Role::Trash => &mut self.trash,
+        }
+    }
+
     /// Follows a folder renamed or moved from `old` to `new`.
     pub fn renamed(&mut self, old: &str, new: &str) {
-        for field in self.fields() {
+        let follow = |field: &mut Option<String>| {
             if let Some(p) = field.as_deref().and_then(|f| crate::renamed_path(f, old, new)) {
                 *field = Some(p);
             }
-        }
+        };
+        self.fields().into_iter().for_each(follow);
+        self.detected.iter_mut().for_each(follow);
     }
 
     /// The folders saved for `account_uid` by an earlier session, so the
@@ -401,6 +466,10 @@ impl SpecialFolders {
             *field = kf.string(account_uid, key).ok().map(|v| v.to_string()).filter(|v| !v.is_empty());
         }
         s.chosen = kf.integer(account_uid, "chosen").map(|v| v as u32).unwrap_or(0);
+        for role in Role::ALL {
+            let key = format!("detected-{}", Self::KEYS[role as usize]);
+            s.detected[role as usize] = kf.string(account_uid, &key).ok().map(|v| v.to_string()).filter(|v| !v.is_empty());
+        }
         if kf.boolean(account_uid, "archive-chosen").unwrap_or(false) {
             s.chosen |= Role::Archive.bit();
         }
@@ -416,6 +485,10 @@ impl SpecialFolders {
             kf.set_string(account_uid, key, field.as_deref().unwrap_or(""));
         }
         kf.set_integer(account_uid, "chosen", self.chosen as i32);
+        for role in Role::ALL {
+            let key = format!("detected-{}", Self::KEYS[role as usize]);
+            kf.set_string(account_uid, &key, self.detected[role as usize].as_deref().unwrap_or(""));
+        }
         let _ = kf.remove_key(account_uid, "archive-chosen");
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
@@ -434,4 +507,83 @@ fn folder_path(value: &str) -> String {
     glib::uri_unescape_string(path, None::<&str>)
         .map(|s| s.to_string())
         .unwrap_or_else(|| path.to_string())
+}
+
+#[cfg(test)]
+mod gmail_tests {
+    use super::*;
+
+    fn folder(full_name: &str, children: Vec<camel::FolderNode>) -> camel::FolderNode {
+        camel::FolderNode {
+            full_name: full_name.to_string(),
+            display_name: full_name.rsplit('/').next().unwrap_or_default().to_string(),
+            flags: camel::FolderInfoFlags::empty(),
+            unread: 0,
+            total: 0,
+            children,
+        }
+    }
+
+    fn gmail(names: &[&str]) -> Vec<camel::FolderNode> {
+        let children = names.iter().map(|n| folder(n, Vec::new())).collect();
+        vec![folder("INBOX", Vec::new()), folder("[Gmail]", children)]
+    }
+
+    #[test]
+    fn finds_gmail_sent_in_any_language() {
+        let none = SpecialFolders::default();
+        let english = gmail(&["[Gmail]/Drafts", "[Gmail]/Sent Mail", "[Gmail]/Trash"]);
+        assert_eq!(gmail_sent(&english, &none).as_deref(), Some("[Gmail]/Sent Mail"));
+        let german = gmail(&["[Google Mail]/Entwürfe", "[Google Mail]/Gesendet"]);
+        assert_eq!(gmail_sent(&german, &none).as_deref(), Some("[Google Mail]/Gesendet"));
+        // Labels of the user's own are not Sent.
+        assert_eq!(gmail_sent(&[folder("Sent Mail", Vec::new())], &none), None);
+        // The Nepali translation names Trash; a folder with a role is
+        // passed over.
+        let nepali = gmail(&["[Gmail]/रद्दीटोकरी"]);
+        let trash = SpecialFolders { trash: Some("[Gmail]/रद्दीटोकरी".into()), ..Default::default() };
+        assert_eq!(gmail_sent(&nepali, &trash), None);
+    }
+}
+
+#[cfg(test)]
+mod automatic_tests {
+    use super::*;
+
+    fn detected() -> SpecialFolders {
+        SpecialFolders { sent: Some("Sent Mail".into()), trash: Some("Trash".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn none_chosen_then_automatic() {
+        // "None" chosen for Sent Mail, then detection gives it Sent.
+        let mut saved = SpecialFolders::default();
+        saved.set(Role::Sent, None);
+        let mut s = detected().merged(Some(&saved));
+        assert_eq!(s.sent, None);
+        assert!(s.is_chosen("Sent Mail"));
+        assert_eq!(s.detected_role_of("Sent Mail"), Some(Role::Sent));
+        assert!(!s.is_chosen("Trash"));
+        s.automatic("Sent Mail");
+        assert_eq!(s.sent.as_deref(), Some("Sent Mail"));
+        assert!(!s.is_chosen("Sent Mail"));
+    }
+
+    #[test]
+    fn automatic_takes_the_role_back() {
+        // Sent chosen for another folder: Sent Mail shows None, and
+        // Automatic on it gives Sent back, taking it from Outbox.
+        let mut saved = SpecialFolders::default();
+        saved.set(Role::Sent, Some("Outbox".into()));
+        let mut s = detected().merged(Some(&saved));
+        assert_eq!(s.role_of("Sent Mail"), None);
+        assert!(s.is_chosen("Sent Mail") && s.is_chosen("Outbox"));
+        s.automatic("Sent Mail");
+        assert_eq!(s.sent.as_deref(), Some("Sent Mail"));
+        assert!(!s.is_chosen("Outbox"));
+        // A folder no choice concerns is left alone.
+        let before = s.clone();
+        s.automatic("Receipts");
+        assert_eq!(s, before);
+    }
 }

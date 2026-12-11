@@ -70,6 +70,14 @@
   </screenshots>
 
   <releases>
+    <release version="0.7.3" date="2026-12-11">
+      <description>
+        <p>When the Unified Inbox is turned on, Salutations opens to it and stays there, even when accounts are still starting up after logging in. It can be turned on with any number of accounts. An account that starts up late no longer goes missing from the sidebar until Salutations restarts.</p>
+        <p>Messages from an account that is still downloading get more time to open, and say so if they still cannot.</p>
+        <p>A folder's "Use as" setting can go back to Automatic, which shows the role detection gives the folder.</p>
+        <p>Gmail's Sent folder is recognized in most languages, so it shows as Sent and the messages you replied to say so. Sent messages are no longer at risk of being saved twice in Gmail, which saves them itself, even when Sent is chosen by hand. Gmail's folders show at the top of the account instead of inside "[Gmail]", its special folders in their usual places, and a search shows each Gmail message once instead of once per label.</p>
+      </description>
+    </release>
     <release version="0.7.2" date="2026-12-08">
       <description>
         <p>Recipients' keys can be looked up on several keyservers, tried in the order set in Preferences after the recipient's own domain. keys.mailvelope.com joins keys.openpgp.org in the defaults; a keyserver chosen before is kept as the only one.</p>

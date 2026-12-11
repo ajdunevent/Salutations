@@ -91,6 +91,10 @@ impl Daemon {
     }
 
     async fn file_sent(self: &Rc<Self>, acct: &AccountState, msg: &camel::MimeMessage) {
+        // Gmail files sent messages itself.
+        if acct.account.is_gmail() {
+            return;
+        }
         let Some(sent) = acct.special().and_then(|s| s.sent) else { return };
         let result = match self.folder(acct.uid(), &sent).await {
             Ok(folder) => send::append(&folder, msg, SEEN).await.map(|_| ()),

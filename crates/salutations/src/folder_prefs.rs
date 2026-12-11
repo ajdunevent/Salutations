@@ -29,6 +29,8 @@ pub enum FolderOp {
     Move { account: String, path: String },
     Delete { account: String, path: String },
     SetRole { account: String, path: String, role: Option<Role> },
+    /// Gives the folder's role back to detection.
+    SetAutomatic { account: String, path: String },
     SetHidden { account: String, path: String, hidden: bool },
 }
 
@@ -264,17 +266,30 @@ fn folder_content(dialog: &adw::PreferencesDialog, account: &str, item: &FolderI
         group.add(&hide);
     }
     if !inbox {
-        let labels: Vec<&str> = ROLES.iter().map(|r| r.map_or("None", Role::label)).collect();
+        // First "Automatic (…)": what detection gives the folder; before
+        // the first check there is nothing to name.
+        let automatic = if special.detected.iter().all(Option::is_none) {
+            "Automatic".to_string()
+        } else {
+            format!("Automatic ({})", special.detected_role_of(&path).map_or("None", Role::label))
+        };
+        let labels: Vec<&str> = std::iter::once(automatic.as_str()).chain(ROLES.iter().map(|r| r.map_or("None", Role::label))).collect();
+        let chosen = special.is_chosen(&path);
+        let selected = if chosen { 1 + ROLES.iter().position(|r| *r == role).unwrap_or(0) } else { 0 };
         let use_as = adw::ComboRow::builder()
             .title("Use as")
             .model(&gtk::StringList::new(&labels))
-            .selected(ROLES.iter().position(|r| *r == role).unwrap_or(0) as u32)
+            .selected(selected as u32)
             .build();
         let (act, a, p) = (hooks.act.clone(), account.to_string(), path.clone());
-        use_as.connect_selected_notify(move |row| {
-            let chosen = ROLES.get(row.selected() as usize).copied().flatten();
-            if chosen != role {
-                act(FolderOp::SetRole { account: a.clone(), path: p.clone(), role: chosen });
+        use_as.connect_selected_notify(move |row| match row.selected() as usize {
+            0 if chosen => act(FolderOp::SetAutomatic { account: a.clone(), path: p.clone() }),
+            0 => {}
+            i => {
+                let pick = ROLES.get(i - 1).copied().flatten();
+                if !chosen || pick != role {
+                    act(FolderOp::SetRole { account: a.clone(), path: p.clone(), role: pick });
+                }
             }
         });
         group.add(&use_as);

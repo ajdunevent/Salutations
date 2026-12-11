@@ -1,7 +1,8 @@
 use edataserver::prelude::*;
 use edataserver::{
-    E_SOURCE_EXTENSION_GOA, E_SOURCE_EXTENSION_MAIL_ACCOUNT, E_SOURCE_EXTENSION_MAIL_IDENTITY,
-    Source, SourceMailAccount, SourceMailIdentity, SourceRegistry,
+    E_SOURCE_EXTENSION_AUTHENTICATION, E_SOURCE_EXTENSION_GOA, E_SOURCE_EXTENSION_MAIL_ACCOUNT,
+    E_SOURCE_EXTENSION_MAIL_IDENTITY, Source, SourceAuthentication, SourceMailAccount, SourceMailIdentity,
+    SourceRegistry,
 };
 
 /// An IMAP account from GNOME Online Accounts.
@@ -25,6 +26,24 @@ impl Account {
     pub fn display_name(&self) -> String {
         self.source.display_name().map(|n| n.to_string()).unwrap_or_default()
     }
+
+    /// Gmail files each sent message in its Sent folder itself, so a copy
+    /// saved there would be a second one; puts its special folders inside
+    /// "[Gmail]"; and shows each message in every folder for its labels
+    /// and in All Mail. Known from the account's IMAP host, as Camel tells
+    /// Gmail apart, so it holds before the server answers.
+    pub fn is_gmail(&self) -> bool {
+        self.source
+            .extension::<SourceAuthentication>(E_SOURCE_EXTENSION_AUTHENTICATION)
+            .and_then(|a| a.host())
+            .is_some_and(|h| is_gmail_host(&h))
+    }
+}
+
+/// Camel's test for a Gmail server (camel_imapx_store_is_gmail_server).
+fn is_gmail_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host.contains(".gmail.com") || host.contains(".googlemail.com")
 }
 
 const IMAP_BACKEND: &str = "imapx";
@@ -158,4 +177,17 @@ pub fn watch_mail_accounts<F: Fn(&SourceRegistry) + Send + Sync + 'static>(
         registry.connect_source_disabled(filter(f.clone())),
         registry.connect_source_changed(filter(f)),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gmail_hosts() {
+        assert!(is_gmail_host("imap.gmail.com"));
+        assert!(is_gmail_host("IMAP.GoogleMail.com"));
+        assert!(!is_gmail_host("imap.fastmail.com"));
+        assert!(!is_gmail_host("gmail.example.org"));
+    }
 }

@@ -2,7 +2,7 @@
 //! module shows the query, the scope, and the hits.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -31,6 +31,9 @@ pub struct Search {
     selection: gtk::SingleSelection,
     /// Result key (see [`key`]) to its folder and UID.
     hits: RefCell<HashMap<String, (camel::Folder, String)>>,
+    /// Message-ID hashes shown per account, for accounts whose folders
+    /// hold copies of one message (Gmail's labels and All Mail).
+    shown: RefCell<HashSet<(String, u64)>>,
     on_query: RefCell<Option<QueryHandler>>,
     on_open: RefCell<Option<OpenHandler>>,
     suppress: Cell<bool>,
@@ -140,6 +143,7 @@ impl Search {
             store,
             selection,
             hits: RefCell::new(HashMap::new()),
+            shown: RefCell::new(HashSet::new()),
             on_query: RefCell::new(None),
             on_open: RefCell::new(None),
             suppress: Cell::new(false),
@@ -217,6 +221,7 @@ impl Search {
     pub fn clear(&self) {
         let had = !self.checked().is_empty();
         self.hits.borrow_mut().clear();
+        self.shown.borrow_mut().clear();
         self.suppress.set(true);
         self.store.remove_all();
         self.suppress.set(false);
@@ -286,12 +291,15 @@ impl Search {
     }
 
     /// Adds results not shown yet. `location` labels them with their
-    /// folder when the scope goes beyond the open one.
-    pub fn add(&self, account: &str, folder: &camel::Folder, uids: &[String], location: Option<&str>) {
+    /// folder when the scope goes beyond the open one. With `copies`, a
+    /// message whose Message-ID already shows for the account is a copy
+    /// and left out; one without a Message-ID always shows.
+    pub fn add(&self, account: &str, folder: &camel::Folder, uids: &[String], location: Option<&str>, copies: bool) {
         let name = folder.full_name().map(|n| n.to_string()).unwrap_or_default();
         let mut rows = Vec::new();
         {
             let mut hits = self.hits.borrow_mut();
+            let mut shown = self.shown.borrow_mut();
             for uid in uids {
                 let k = key(account, &name, uid);
                 if hits.contains_key(&k) {
@@ -299,6 +307,10 @@ impl Search {
                 }
                 let Some(info) = folder.message_info(uid) else { continue };
                 let Some(row) = hit_row(&info, &k, location.map(str::to_string)) else { continue };
+                let id = info.message_id();
+                if copies && id != 0 && !shown.insert((account.to_string(), id)) {
+                    continue;
+                }
                 hits.insert(k, (folder.clone(), uid.clone()));
                 rows.push(row);
             }

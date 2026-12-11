@@ -464,6 +464,7 @@ impl Window {
                 | FolderOp::Move { account, .. }
                 | FolderOp::Delete { account, .. }
                 | FolderOp::SetRole { account, .. }
+                | FolderOp::SetAutomatic { account, .. }
                 | FolderOp::SetHidden { account, .. } => account.clone(),
             };
             let Some(ctl) = this.ctl_of(&account) else { return };
@@ -481,6 +482,11 @@ impl Window {
                 FolderOp::Move { path, .. } => this.move_folder(&ctl, &path),
                 FolderOp::Delete { path, .. } => this.delete_folder(&ctl, &path),
                 FolderOp::SetRole { path, role, .. } => this.set_role(&ctl, &path, role),
+                FolderOp::SetAutomatic { path, .. } => {
+                    let mut special = ctl.eng.special().unwrap_or_default();
+                    special.automatic(&path);
+                    this.store_special(&ctl, special);
+                }
                 FolderOp::SetHidden { path, hidden, .. } => this.set_folder_hidden(&ctl, &path, hidden),
             }
         });
@@ -497,6 +503,11 @@ impl Window {
         if let Some(role) = role {
             special.set(role, Some(path.to_string()));
         }
+        self.store_special(ctl, special);
+    }
+
+    /// Saves the account's roles and redraws its folders.
+    fn store_special(self: &Rc<Self>, ctl: &Rc<AccountCtl>, special: salutations_core::SpecialFolders) {
         self.engine.set_special(&ctl.eng, special);
         let (this, ctl) = (self.clone(), ctl.clone());
         glib::spawn_future_local(async move {

@@ -296,7 +296,7 @@ impl Engine {
 
     fn emit_folders(&self, acct: &AccountState, nodes: &[camel::FolderNode], rebuild: bool) {
         let special = acct.special().unwrap_or_default();
-        let nodes = sort_folders(nodes, &special);
+        let nodes = sort_folders(nodes, &special, acct.account.is_gmail());
         self.emit(Event::Folders { account: acct.account.uid.clone(), nodes, rebuild });
     }
 
@@ -497,8 +497,11 @@ impl Engine {
             log(&format!("{}: open folder refreshed", acct.account.uid));
         }
         if !acct.special_checked.get()
-            && let Ok(special) = self.session.special_folders(&store).await
+            && let Ok(mut special) = self.session.special_folders(&store).await
         {
+            if special.sent.is_none() && acct.account.is_gmail() {
+                special.sent = crate::gmail_sent(&fresh, &special);
+            }
             let special = special.merged(acct.special.borrow().as_ref());
             log(&format!("{}: special folders checked", acct.account.uid));
             acct.special_checked.set(true);
@@ -890,7 +893,28 @@ impl Engine {
     }
 }
 
-pub fn sort_folders(nodes: &[camel::FolderNode], s: &SpecialFolders) -> Vec<camel::FolderNode> {
+/// The account's top-level folders in display order: INBOX, the special
+/// folders, then the others by name. For Gmail (`gmail`), the folders
+/// inside "[Gmail]" (or "[Google Mail]") take its place at the top level,
+/// which holds no messages itself, and those without a role (Starred,
+/// Important, All Mail) come before the others. Only the display changes;
+/// each folder keeps its full name.
+pub fn sort_folders(nodes: &[camel::FolderNode], s: &SpecialFolders, gmail: bool) -> Vec<camel::FolderNode> {
+    let container = |n: &camel::FolderNode| {
+        gmail
+            && n.flags.contains(camel::FolderInfoFlags::NOSELECT)
+            && (n.full_name == "[Gmail]" || n.full_name == "[Google Mail]")
+    };
+    let mut out = Vec::new();
+    let mut lifted = HashSet::new();
+    for n in nodes {
+        if container(n) {
+            lifted.extend(n.children.iter().map(|c| c.full_name.clone()));
+            out.extend(n.children.iter().cloned());
+        } else {
+            out.push(n.clone());
+        }
+    }
     let rank = |n: &camel::FolderNode| -> usize {
         let is = |f: &Option<String>| f.as_deref() == Some(n.full_name.as_str());
         match () {
@@ -900,10 +924,10 @@ pub fn sort_folders(nodes: &[camel::FolderNode], s: &SpecialFolders) -> Vec<came
             _ if is(&s.junk) => 3,
             _ if is(&s.trash) => 4,
             _ if is(&s.archive) => 5,
-            _ => 6,
+            _ if lifted.contains(&n.full_name) => 6,
+            _ => 7,
         }
     };
-    let mut out = nodes.to_vec();
     out.sort_by(|a, b| {
         rank(a)
             .cmp(&rank(b))
@@ -953,4 +977,61 @@ fn is_offline(e: &glib::Error) -> bool {
         .iter()
         .any(|k| e.matches(*k))
         || e.matches(camel::ServiceError::Unavailable)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(full_name: &str, flags: camel::FolderInfoFlags, children: Vec<camel::FolderNode>) -> camel::FolderNode {
+        camel::FolderNode {
+            full_name: full_name.to_string(),
+            display_name: full_name.rsplit('/').next().unwrap_or_default().to_string(),
+            flags,
+            unread: 0,
+            total: 0,
+            children,
+        }
+    }
+
+    fn names(nodes: &[camel::FolderNode]) -> Vec<&str> {
+        nodes.iter().map(|n| n.full_name.as_str()).collect()
+    }
+
+    #[test]
+    fn gmail_folders_move_up() {
+        let f = |n: &str| folder(n, camel::FolderInfoFlags::empty(), Vec::new());
+        let gmail = folder(
+            "[Gmail]",
+            camel::FolderInfoFlags::NOSELECT,
+            ["All Mail", "Drafts", "Important", "Sent Mail", "Spam", "Starred", "Trash"].map(|n| f(&format!("[Gmail]/{n}"))).to_vec(),
+        );
+        let nodes = vec![f("Receipts"), gmail, f("INBOX")];
+        let special = SpecialFolders {
+            drafts: Some("[Gmail]/Drafts".into()),
+            sent: Some("[Gmail]/Sent Mail".into()),
+            junk: Some("[Gmail]/Spam".into()),
+            trash: Some("[Gmail]/Trash".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            names(&sort_folders(&nodes, &special, true)),
+            [
+                "INBOX",
+                "[Gmail]/Drafts",
+                "[Gmail]/Sent Mail",
+                "[Gmail]/Spam",
+                "[Gmail]/Trash",
+                "[Gmail]/All Mail",
+                "[Gmail]/Important",
+                "[Gmail]/Starred",
+                "Receipts",
+            ]
+        );
+        // Other servers keep the tree, and so does a "[Gmail]" that holds
+        // messages.
+        assert_eq!(names(&sort_folders(&nodes, &special, false)), ["INBOX", "[Gmail]", "Receipts"]);
+        let selectable = vec![f("INBOX"), folder("[Gmail]", camel::FolderInfoFlags::empty(), vec![f("[Gmail]/x")])];
+        assert_eq!(names(&sort_folders(&selectable, &special, true)), ["INBOX", "[Gmail]"]);
+    }
 }

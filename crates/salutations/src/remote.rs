@@ -5,7 +5,7 @@
 //! are parsed here with Camel's MIME parser.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
@@ -57,6 +57,16 @@ pub fn call_sync(name: &str, a: glib::Variant) -> Result<glib::Variant, glib::Er
 }
 
 pub async fn call(name: &str, a: glib::Variant) -> Result<glib::Variant, glib::Error> {
+    call_waiting(name, a, -1).await
+}
+
+/// A message from an account that is syncing can wait behind the sync's
+/// downloads for longer than D-Bus's default 25 seconds.
+const SYNCING_WAIT_MS: i32 = if cfg!(test) { 500 } else { 75_000 };
+
+/// Calls the background process, waiting `timeout_ms`; -1 is D-Bus's
+/// default.
+async fn call_waiting(name: &str, a: glib::Variant, timeout_ms: i32) -> Result<glib::Variant, glib::Error> {
     conn()
         .call_future(
             None,
@@ -66,7 +76,7 @@ pub async fn call(name: &str, a: glib::Variant) -> Result<glib::Variant, glib::E
             Some(&call_params(name, a)),
             Some(glib::VariantTy::new("(v)").expect("type")),
             gio::DBusCallFlags::NONE,
-            -1,
+            timeout_ms,
         )
         .await
         .map(unwrap_result)
@@ -180,6 +190,10 @@ pub struct Engine {
     held: RefCell<Option<Vec<Request>>>,
     /// Each account's latest tree, which may come before the account.
     trees: RefCell<HashMap<String, Vec<salutations_core::camel::FolderNode>>>,
+    /// The background process's latest account list. An account in it that
+    /// this process's registry has not loaded yet is left out until the
+    /// registry has it.
+    listed: RefCell<Vec<AccountInfo>>,
 }
 
 impl Engine {
@@ -193,6 +207,7 @@ impl Engine {
             started: Cell::new(false),
             trees: RefCell::new(HashMap::new()),
             held: RefCell::new(Some(Vec::new())),
+            listed: RefCell::new(Vec::new()),
         })
     }
 
@@ -235,6 +250,16 @@ impl Engine {
             this.event(&name, &data);
         });
         *self.subscription.borrow_mut() = Some(sub);
+        // The registry emits on the main context it was created on.
+        let weak = glib::thread_guard::ThreadGuard::new(Rc::downgrade(self));
+        salutations_core::watch_mail_accounts(&self.registry, move |_| {
+            let Some(this) = weak.get_ref().upgrade() else { return };
+            let listed = this.listed.borrow().clone();
+            let missing = listed.iter().any(|i| this.account(&i.uid).is_none());
+            if missing {
+                this.set_accounts(listed);
+            }
+        });
         let this = self.clone();
         glib::spawn_future_local(async move {
             match call("hello", ipc::unit()).await {
@@ -271,6 +296,7 @@ impl Engine {
     }
 
     fn set_accounts(&self, list: Vec<AccountInfo>) {
+        *self.listed.borrow_mut() = list.clone();
         let found = salutations_core::mail_accounts(&self.registry);
         let mut accounts = Vec::new();
         for info in list {
@@ -285,6 +311,10 @@ impl Engine {
                     accounts.push(Rc::new(AccountState { account, info: RefCell::new(info) }));
                 }
             }
+        }
+        SYNCING.with(|s| s.borrow_mut().clear());
+        for a in &accounts {
+            note_state(a.uid(), &a.info.borrow().state);
         }
         *self.accounts.borrow_mut() = accounts;
         self.emit(Event::Accounts);
@@ -311,6 +341,7 @@ impl Engine {
                 let Some(info) = data.get::<AccountInfo>() else { return };
                 let Some(a) = self.account(&info.uid) else { return };
                 let old = a.info.replace(info.clone());
+                note_state(&info.uid, &info.state);
                 if old.state != info.state || old.message != info.message {
                     self.emit(Event::SyncState(info.uid.clone()));
                 }
@@ -471,6 +502,19 @@ type Handlers = Vec<(u64, (String, String), ChangedHandler)>;
 thread_local! {
     static HANDLERS: RefCell<Handlers> = const { RefCell::new(Vec::new()) };
     static NEXT: Cell<u64> = const { Cell::new(1) };
+    /// The accounts syncing now, for the folders' calls.
+    static SYNCING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+}
+
+fn note_state(uid: &str, state: &str) {
+    SYNCING.with(|s| {
+        let mut s = s.borrow_mut();
+        if state == "syncing" {
+            s.insert(uid.to_string());
+        } else {
+            s.remove(uid);
+        }
+    });
 }
 
 fn key_of(account: &str, name: &str) -> (String, String) {
@@ -686,8 +730,18 @@ impl Folder {
 
     pub fn message_future(&self, uid: &str, _priority: i32) -> Pin<Box<dyn Future<Output = Result<Option<Real>, glib::Error>>>> {
         let (a, n, u) = (self.0.account.clone(), self.0.name.clone(), uid.to_string());
+        // The account's state when asked decides the wait.
+        let syncing = SYNCING.with(|s| s.borrow().contains(&a));
         Box::pin(async move {
-            let v = call("message", args((a, n, u))).await?;
+            let v = match call_waiting("message", args((a, n, u)), if syncing { SYNCING_WAIT_MS } else { -1 }).await {
+                Err(e) if syncing && e.matches(gio::IOErrorEnum::TimedOut) => {
+                    return Err(glib::Error::new(
+                        gio::IOErrorEnum::TimedOut,
+                        "This account is still downloading its messages. Try again in a moment.",
+                    ));
+                }
+                v => v?,
+            };
             let (found, data) = v.get::<(bool, glib::Variant)>().ok_or_else(|| op_error("Bad message"))?;
             if !found {
                 return Ok(None);
@@ -932,4 +986,77 @@ pub async fn send_message(
     let to = recipients.encode().map(|s| s.to_string()).unwrap_or_default();
     transmit(&account.uid, &msg, &from, &to).await?;
     Ok(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A background process that answers each "message" after a second,
+    /// with no message, on one end of a socket pair; the other end is this
+    /// process's connection.
+    async fn slow_daemon() {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        let server = gio::Socket::from_fd(std::os::fd::OwnedFd::from(theirs)).expect("socket").connection_factory_create_connection();
+        let client = gio::Socket::from_fd(std::os::fd::OwnedFd::from(ours)).expect("socket").connection_factory_create_connection();
+        let guid = gio::dbus_generate_guid();
+        let (server, client) = futures_join(
+            gio::DBusConnection::new_future(&server, Some(&guid), gio::DBusConnectionFlags::AUTHENTICATION_SERVER, None),
+            gio::DBusConnection::new_future(&client, None, gio::DBusConnectionFlags::AUTHENTICATION_CLIENT, None),
+        )
+        .await;
+        let (server, client) = (server.expect("server"), client.expect("client"));
+        let node = gio::DBusNodeInfo::for_xml(ipc::XML).expect("interface");
+        let iface = node.lookup_interface(ipc::IFACE).expect("interface");
+        let id = server
+            .register_object(ipc::PATH, &iface)
+            .method_call(|_, _, _, _, _, _, invocation| {
+                glib::timeout_add_local_once(std::time::Duration::from_secs(1), move || {
+                    let none = (false, glib::Variant::array_from_fixed_array::<u8>(&[])).to_variant();
+                    invocation.return_value(Some(&(none,).to_variant()));
+                });
+            })
+            .build()
+            .expect("registered");
+        std::mem::forget((server, id));
+        let _ = CONN.set(client);
+    }
+
+    async fn futures_join<A: Future, B: Future + 'static>(a: A, b: B) -> (A::Output, B::Output)
+    where
+        B::Output: 'static,
+    {
+        let b = glib::spawn_future_local(b);
+        let a = a.await;
+        (a, b.await.expect("joined"))
+    }
+
+    #[test]
+    fn syncing_accounts_wait_longer() {
+        let ctx = glib::MainContext::default();
+        ctx.block_on(async {
+            slow_daemon().await;
+            let folder = |account: &str| {
+                Folder(Arc::new(Inner {
+                    account: account.to_string(),
+                    name: "INBOX".to_string(),
+                    display: "Inbox".to_string(),
+                    summary: Mutex::new(Summary::default()),
+                    frozen: Mutex::new(None),
+                }))
+            };
+            // Syncing, with the test's half-second wait: timed out, and
+            // said why.
+            note_state("busy", "syncing");
+            let Err(e) = folder("busy").message_future("1", 0).await else { panic!("expected a timeout") };
+            assert!(e.matches(gio::IOErrorEnum::TimedOut), "{e}");
+            assert_eq!(e.message(), "This account is still downloading its messages. Try again in a moment.");
+            // Otherwise D-Bus's default wait, which the answer beats.
+            let r = folder("idle").message_future("1", 0).await;
+            assert!(matches!(r, Ok(None)), "{:?}", r.as_ref().err().map(|e| e.message().to_string()));
+            // A sync's end puts the account back on the default wait.
+            note_state("busy", "idle");
+            assert!(matches!(folder("busy").message_future("1", 0).await, Ok(None)));
+        });
+    }
 }

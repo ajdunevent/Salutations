@@ -12,6 +12,7 @@ pub mod crypto;
 pub mod debug;
 pub mod downsync;
 pub mod engine;
+mod gmail_names;
 pub mod hidden;
 pub mod ipc;
 pub mod links;
@@ -35,7 +36,7 @@ use std::path::PathBuf;
 
 pub use accounts::{Account, mail_accounts, watch_mail_accounts};
 pub use render::{Address, Rendered};
-pub use session::{Role, Session, SpecialFolders};
+pub use session::{Role, Session, SpecialFolders, gmail_sent};
 pub use settings::{AttachKey, ComposePrefs, DEFAULT_KEYSERVERS, ImportKeys, Settings, SyncPrefs};
 
 pub use camel;

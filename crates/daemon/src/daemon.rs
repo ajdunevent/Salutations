@@ -537,7 +537,7 @@ impl Daemon {
                                 && let Ok(nodes) = this.engine.session.folders_future(&store, false).await
                             {
                                 let special = a.special().unwrap_or_default();
-                                let nodes: Vec<Node> = ipc::flatten_nodes(&engine::sort_folders(&nodes, &special));
+                                let nodes: Vec<Node> = ipc::flatten_nodes(&engine::sort_folders(&nodes, &special, a.account.is_gmail()));
                                 this.emit("folders", (a.uid().to_string(), nodes, true).to_variant());
                             }
                         });

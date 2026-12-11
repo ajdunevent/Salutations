@@ -220,6 +220,9 @@ pub struct Window {
     /// Shows its accent colour while a filter is on.
     filter_button: gtk::MenuButton,
     filter_empty: adw::StatusPage,
+    /// Over the list while the Unified Inbox is open with every account
+    /// excluded from it.
+    unified_empty: adw::StatusPage,
     /// Pull to refresh on the message list and the search results.
     pull: Rc<crate::pull_refresh::PullRefresh>,
     /// Over the message list while the open folder's account is paused.
@@ -498,8 +501,16 @@ impl Window {
                 .visible(false)
                 .build();
             filter_empty.add_css_class("compact");
+            let unified_empty = adw::StatusPage::builder()
+                .icon_name("salutations-inbox-symbolic")
+                .title("No Accounts Included")
+                .description("Turn on “Include in Unified Inbox” for an account in Preferences")
+                .visible(false)
+                .build();
+            unified_empty.add_css_class("compact");
             let list_overlay = gtk::Overlay::builder().child(&list.widget).build();
             list_overlay.add_overlay(&filter_empty);
+            list_overlay.add_overlay(&unified_empty);
             list_stack.add_named(&list_overlay, Some("list"));
             list_stack.add_named(&search.results, Some("results"));
             let compose_float = gtk::Button::builder()
@@ -788,6 +799,7 @@ impl Window {
                 queue: RefCell::new(Vec::new()),
                 filter_button,
                 filter_empty,
+                unified_empty,
                 working: RefCell::new(HashSet::new()),
             }
         });
@@ -1574,7 +1586,7 @@ impl Window {
         accounts.sort_by_key(|c| found.iter().position(|a| Rc::ptr_eq(a, &c.eng)));
         let mut objs: Vec<FolderObject> = accounts.iter().map(|c| c.obj.clone()).collect();
         drop(accounts);
-        if !self.unified_accounts().is_empty() {
+        if self.unified_shown() {
             objs.insert(0, self.unified.clone());
         }
         // Rebuilding the rows would collapse every expanded folder, so it
@@ -1708,16 +1720,22 @@ impl Window {
         // A rebuilt tree drops the selection; restore it, or open INBOX
         // of the first account on first load.
         // A folder hidden from elsewhere while open gives way to Inbox.
-        let reselect = open
-            .as_deref()
-            .and_then(|name| if hidden_by(ctl, name).is_some() { ctl.obj.find("INBOX") } else { ctl.obj.find(name) })
-            .or_else(|| {
-                let first = self.accounts.borrow().first().is_some_and(|c| Rc::ptr_eq(c, ctl));
-                if !first || self.open.borrow().is_some() || self.folders.selected().is_some_and(|o| o.unified()) {
-                    return None;
-                }
-                Some(if self.unified_accounts().is_empty() { ctl.obj.find("INBOX")? } else { self.unified.clone() })
-            });
+        // The Unified Inbox's part in each account is that account's INBOX,
+        // which is not what is open: the Unified Inbox stays selected.
+        let unified_open = self.open.borrow().as_ref().is_some_and(|o| o.unified);
+        let restored = if unified_open {
+            (!self.folders.selected().is_some_and(|o| o.unified())).then(|| self.unified.clone())
+        } else {
+            open.as_deref()
+                .and_then(|name| if hidden_by(ctl, name).is_some() { ctl.obj.find("INBOX") } else { ctl.obj.find(name) })
+        };
+        let reselect = restored.or_else(|| {
+            let first = self.accounts.borrow().first().is_some_and(|c| Rc::ptr_eq(c, ctl));
+            if !first || self.open.borrow().is_some() || self.folders.selected().is_some_and(|o| o.unified()) {
+                return None;
+            }
+            Some(if self.unified_shown() { self.unified.clone() } else { ctl.obj.find("INBOX")? })
+        });
         if let Some(obj) = reselect {
             self.folders.select(&obj);
         }
@@ -1725,6 +1743,7 @@ impl Window {
     }
 
     fn open_folder(self: &Rc<Self>, obj: &FolderObject) {
+        self.unified_empty.set_visible(false);
         if obj.unified() {
             if !self.open.borrow().as_ref().is_some_and(|o| o.unified) {
                 self.open_unified();
@@ -2358,13 +2377,23 @@ impl Window {
                         .filter(|(c, _)| Rc::ptr_eq(c, &ctl))
                         .map(|(_, path)| (path.clone(), several.then(|| ctl.account.display_name())))
                         .collect(),
-                    _ => folder_choices(&ctl, &[], false)
-                        .into_iter()
-                        .map(|c| {
-                            let loc = if several { format!("{} · {}", ctl.account.display_name(), c.path) } else { c.path };
-                            (c.full_name, Some(loc))
-                        })
-                        .collect(),
+                    _ => {
+                        let mut choices = folder_choices(&ctl, &[], false);
+                        // Gmail's Starred, Important, and All Mail show
+                        // messages kept in other folders too; searched
+                        // last, they add only those found nowhere else.
+                        if ctl.account.is_gmail() {
+                            let special = ctl.eng.special().unwrap_or_default();
+                            choices.sort_by_key(|c| gmail_view(&c.full_name, &special));
+                        }
+                        choices
+                            .into_iter()
+                            .map(|c| {
+                                let loc = if several { format!("{} · {}", ctl.account.display_name(), c.path) } else { c.path };
+                                (c.full_name, Some(loc))
+                            })
+                            .collect()
+                    }
                 };
                 (ctl, folders)
             })
@@ -2405,7 +2434,7 @@ impl Window {
                     if !current(&this) {
                         return;
                     }
-                    this.search.add(&ctl.account.uid, &folder, &uids, loc.as_deref());
+                    this.search.add(&ctl.account.uid, &folder, &uids, loc.as_deref(), ctl.account.is_gmail());
                     list.push((folder, loc));
                 }
                 opened.push((ctl, list));
@@ -2439,7 +2468,7 @@ impl Window {
                         if this.search_gen.get() != generation || cancel.is_cancelled() {
                             return;
                         }
-                        this.search.add(&ctl.account.uid, &folder, &uids, loc.as_deref());
+                        this.search.add(&ctl.account.uid, &folder, &uids, loc.as_deref(), ctl.account.is_gmail());
                     }
                     if this.search_gen.get() == generation {
                         this.set_searching(this.searching.get().saturating_sub(1));
@@ -3197,6 +3226,13 @@ fn mark_unread(folder: &camel::Folder, uids: &[String]) {
 type MessageKey = (String, i64, String);
 type SearchTargets<F> = Vec<(Rc<AccountCtl>, Vec<(F, Option<String>)>)>;
 
+/// A folder inside Gmail's "[Gmail]" with no role: Starred, Important, or
+/// All Mail, which show messages kept in other folders too.
+fn gmail_view(full_name: &str, special: &SpecialFolders) -> bool {
+    let inside = full_name.starts_with("[Gmail]/") || full_name.starts_with("[Google Mail]/");
+    inside && special.role_of(full_name).is_none()
+}
+
 fn message_key(folder: &camel::Folder, uid: &str) -> Option<MessageKey> {
     let info = folder.message_info(uid)?;
     Some((
@@ -3450,4 +3486,19 @@ fn set_list_width(inner: &adw::NavigationSplitView, width: f64) {
     inner.set_min_sidebar_width(LIST_MIN);
     inner.set_max_sidebar_width(width);
     inner.set_sidebar_width_fraction(LIST_FRACTION);
+}
+
+#[cfg(test)]
+mod gmail_tests {
+    use super::*;
+
+    #[test]
+    fn gmail_views() {
+        let special = SpecialFolders { sent: Some("[Gmail]/Sent Mail".into()), ..Default::default() };
+        assert!(gmail_view("[Gmail]/All Mail", &special));
+        assert!(gmail_view("[Google Mail]/Starred", &special));
+        assert!(!gmail_view("[Gmail]/Sent Mail", &special));
+        assert!(!gmail_view("INBOX", &special));
+        assert!(!gmail_view("Receipts", &special));
+    }
 }

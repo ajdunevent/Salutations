@@ -22,15 +22,20 @@ pub(super) fn join_names(names: &[String]) -> String {
 }
 
 impl Window {
+    /// The Unified Inbox is shown whenever it is turned on, however many
+    /// accounts have arrived: on a cold start the registry delivers them
+    /// one by one, after the window has chosen what to open.
+    pub(super) fn unified_shown(&self) -> bool {
+        Settings::get().unified_inbox
+    }
+
     /// The accounts in the Unified Inbox; empty while it is not shown.
     pub(super) fn unified_accounts(&self) -> Vec<Rc<AccountCtl>> {
         let settings = Settings::get();
         if !settings.unified_inbox {
             return Vec::new();
         }
-        let included: Vec<Rc<AccountCtl>> =
-            self.accounts.borrow().iter().filter(|c| !settings.unified_excluded.contains(&c.account.uid)).cloned().collect();
-        if included.len() < 2 { Vec::new() } else { included }
+        self.accounts.borrow().iter().filter(|c| !settings.unified_excluded.contains(&c.account.uid)).cloned().collect()
     }
 
     /// The account for messages started outside a folder.
@@ -45,23 +50,37 @@ impl Window {
     /// After the accounts or the settings change: the row comes or goes,
     /// and an open Unified Inbox follows the accounts in it.
     pub(super) fn update_unified(self: &Rc<Self>) {
+        let shown = self.unified_shown();
         let included = self.unified_accounts();
         let store = &self.folders.accounts;
         let present = store.item(0).is_some_and(|o| &o == self.unified.upcast_ref::<glib::Object>());
-        if included.is_empty() && present {
+        if !shown && present {
             store.remove(0);
-        } else if !included.is_empty() && !present {
+        } else if shown && !present {
             self.folders.insert_top(&self.unified);
         }
-        let open = self.open.borrow().as_ref().filter(|o| o.unified).map(|o| o.parts.iter().map(|(c, ..)| c.clone()).collect::<Vec<_>>());
-        if let Some(open) = open {
-            let same = open.len() == included.len() && open.iter().zip(&included).all(|(a, b)| Rc::ptr_eq(a, b));
-            if included.is_empty() {
+        let selected = self.folders.selected().is_some_and(|o| o.unified());
+        if !shown {
+            if selected || self.open.borrow().as_ref().is_some_and(|o| o.unified) {
                 let inbox = self.accounts.borrow().first().and_then(|c| c.obj.find("INBOX"));
                 if let Some(obj) = inbox {
                     self.folders.select(&obj);
                 }
-            } else if !same {
+            }
+        } else if self.open.borrow().is_none() && (selected || self.folders.selected().is_none()) {
+            // Before anything is open, or while the Unified Inbox waits for
+            // its first account: it opens, and each account joins as it
+            // arrives.
+            if selected {
+                self.open_unified();
+            } else {
+                self.folders.select(&self.unified);
+            }
+        } else {
+            let open = self.open.borrow().as_ref().filter(|o| o.unified).map(|o| o.parts.iter().map(|(c, ..)| c.clone()).collect::<Vec<_>>());
+            if let Some(open) = open
+                && !(open.len() == included.len() && open.iter().zip(&included).all(|(a, b)| Rc::ptr_eq(a, b)))
+            {
                 self.open_unified();
             }
         }
@@ -84,9 +103,6 @@ impl Window {
     /// The row's unread count and its sync button's state.
     pub(super) fn update_unified_state(&self) {
         let included = self.unified_accounts();
-        if included.is_empty() {
-            return;
-        }
         let unread: i32 = included.iter().filter_map(|c| c.obj.find("INBOX")).map(|o| o.unread().max(0)).sum();
         self.unified.set_unread(unread);
         let states: Vec<SyncState> = included.iter().map(|c| c.obj.sync_state()).collect();
@@ -123,9 +139,24 @@ impl Window {
 
     pub(super) fn open_unified(self: &Rc<Self>) {
         let included = self.unified_accounts();
+        // With no account in it yet, the list is empty: a note says why when
+        // every account there is has been excluded; otherwise the accounts
+        // are still arriving.
         if included.is_empty() {
+            if let Some(old) = self.open.borrow_mut().take() {
+                old.disconnect();
+            }
+            self.title.set_title(&self.unified.title());
+            self.title.set_subtitle("");
+            self.list.set_sources(Vec::new());
+            self.engine.set_open(&[]);
+            self.update_pause_banner();
+            self.update_empty_banner();
+            self.update_outbox_notes();
+            self.unified_empty.set_visible(!self.accounts.borrow().is_empty());
             return;
         }
+        self.unified_empty.set_visible(false);
         if self.list.select_mode() {
             self.window.change_action_state("select-mode", &false.to_variant());
         }
@@ -142,7 +173,11 @@ impl Window {
                     Err(e) => glib::g_warning!("salutations", "Cannot open {}'s Inbox: {}", ctl.account.uid, e),
                 }
             }
-            if this.folders.selected().as_ref() != Some(&this.unified) || opened.is_empty() {
+            // Accounts that arrived meanwhile reopen the Unified Inbox with
+            // them; that later opening shows it.
+            let now = this.unified_accounts();
+            let changed = now.len() != included.len() || !now.iter().zip(&included).all(|(a, b)| Rc::ptr_eq(a, b));
+            if changed || this.folders.selected().as_ref() != Some(&this.unified) || opened.is_empty() {
                 return;
             }
             if let Some(old) = this.open.borrow_mut().take() {

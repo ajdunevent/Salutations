@@ -959,6 +959,10 @@ impl Window {
 
     /// Appends a sent message to the account's Sent folder.
     pub(super) async fn file_sent(self: &Rc<Self>, account: &Rc<AccountCtl>, msg: &camel::MimeMessage) {
+        // Gmail files sent messages itself.
+        if account.account.is_gmail() {
+            return;
+        }
         let sent = account.eng.special().as_ref().and_then(|s| s.sent.clone());
         let store = account.eng.store();
         let (Some(sent), Some(store)) = (sent, store) else { return };

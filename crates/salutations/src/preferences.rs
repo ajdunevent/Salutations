@@ -334,7 +334,6 @@ pub fn show(
         .title("Unified Inbox")
         .subtitle("Show the Inboxes of several accounts together")
         .active(settings.unified_inbox)
-        .visible(accounts.len() > 1)
         .build();
     unified.connect_active_notify(|row| {
         let on = row.is_active();
