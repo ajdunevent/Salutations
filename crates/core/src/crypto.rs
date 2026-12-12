@@ -602,16 +602,23 @@ fn parse_signing_key(listing: &str, key_id: &str) -> SigningKey {
         Before,
         Primary,
         UserIds,
-        Subkey { signing: bool },
+        Subkey { signing: bool, revoked: bool },
     }
     let key_id = key_id.to_ascii_uppercase();
     let mut at = At::Before;
     let mut out = SigningKey::default();
     let mut found: Vec<Revocation> = Vec::new();
+    let mut primary_revoked = false;
+    // A revocation counts only where gpg marks the key revoked ("r"); it
+    // lists signatures it could not check too.
+    let revoked = |f: &[&str]| f.get(1) == Some(&"r");
     for line in listing.lines() {
         let f: Vec<&str> = line.split(':').collect();
         match f.first().copied() {
-            Some("pub") if at == At::Before => at = At::Primary,
+            Some("pub") if at == At::Before => {
+                at = At::Primary;
+                primary_revoked = revoked(&f);
+            }
             // The ID matched more than one key; the first is used.
             Some("pub") => break,
             Some("uid") if at != At::Before => {
@@ -622,17 +629,17 @@ fn parse_signing_key(listing: &str, key_id: &str) -> SigningKey {
                     out.user_id = f.get(9).filter(|s| !s.is_empty()).map(|s| unescape_colons(s));
                 }
             }
-            Some("sub") if at != At::Before => at = At::Subkey { signing: false },
+            Some("sub") if at != At::Before => at = At::Subkey { signing: false, revoked: revoked(&f) },
             Some("fpr") => {
-                if let At::Subkey { signing } = &mut at {
+                if let At::Subkey { signing, .. } = &mut at {
                     *signing = f.get(9).is_some_and(|fpr| fpr.to_ascii_uppercase().ends_with(&key_id));
                 }
             }
             Some("rev") => {
                 let class = f.get(10).copied().unwrap_or("");
                 let applies = match at {
-                    At::Primary => class.starts_with("20"),
-                    At::Subkey { signing: true } => class.starts_with("28"),
+                    At::Primary => primary_revoked && class.starts_with("20"),
+                    At::Subkey { signing: true, revoked: true } => class.starts_with("28"),
                     _ => false,
                 };
                 if !applies {
@@ -845,7 +852,7 @@ pub fn protect_sync(
         part = ctx.sign_sync(s, &part)?;
     }
     if let Some(to) = encrypt_to {
-        let mut recipients = resolve_keys_sync(ctx, to).map_err(|missing| {
+        let mut recipients = resolve_keys_sync(to).map_err(|missing| {
             glib::Error::new(gio::IOErrorEnum::NotFound, &format!("No key for {}", missing.join(", ")))
         })?;
         if let Some(s) = signer {
@@ -861,7 +868,7 @@ pub fn protect_sync(
 /// with that address, so a key imported to replace an older one is used.
 /// Expired and revoked keys count as missing. The addresses without one
 /// are the error. Runs gpg; blocks.
-pub fn resolve_keys_sync(_ctx: &GpgContext, addresses: &[String]) -> Result<Vec<String>, Vec<String>> {
+pub fn resolve_keys_sync(addresses: &[String]) -> Result<Vec<String>, Vec<String>> {
     let mut found = Vec::new();
     let mut missing = Vec::new();
     for a in addresses {
@@ -885,8 +892,8 @@ pub fn resolve_keys_sync(_ctx: &GpgContext, addresses: &[String]) -> Result<Vec<
 }
 
 /// Recipients without a usable key in the keyring. Runs gpg; blocks.
-pub fn missing_keys_sync(ctx: &GpgContext, addresses: &[String]) -> Vec<String> {
-    resolve_keys_sync(ctx, addresses).err().unwrap_or_default()
+pub fn missing_keys_sync(addresses: &[String]) -> Vec<String> {
+    resolve_keys_sync(addresses).err().unwrap_or_default()
 }
 
 // Looking keys up
@@ -1091,6 +1098,12 @@ fpr:::::::::0000000000000000000000005555555555555555:
         assert!(!with("20x,02").is_soft() && !with("20x,6e").is_soft());
         // A user ID revocation (30x) is not the key's.
         let l = "pub:u:1:1:K:1:::-:::sc:\nfpr:::::::::FPR:\nuid:r::::1::H::X <x@example.org>:\nrev:::1:K:100::::X:30x,20::FPR:::10:\n";
+        assert_eq!(parse_signing_key(l, "FPR").revocation, None);
+    }
+
+    #[test]
+    fn unchecked_revocation_ignored() {
+        let l = "pub:u:1:1:K:1:::-:::sc:\nfpr:::::::::FPR:\nrev:::1:K:100::::X:20x,02::FPR:::10:\nuid:u::::1::H::X:\n";
         assert_eq!(parse_signing_key(l, "FPR").revocation, None);
     }
 

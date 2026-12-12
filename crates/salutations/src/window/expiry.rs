@@ -32,7 +32,7 @@ fn due_keys(keys: &[OwnKey], accounts: &[(String, String, ComposePrefs)], now: i
         let Some(key) = keys.iter().find(|k| k.fingerprint.eq_ignore_ascii_case(fpr)) else { continue };
         let Some(until) = key.usable_until.filter(|_| key.usable_at(now)) else { continue };
         let soon = until - now <= i64::from(prefs.expiry_warning_days) * DAY;
-        let quiet = prefs.quiet_expiries.contains(&ComposePrefs::expiry_tag(&key.fingerprint, until));
+        let quiet = prefs.quiets(&key.fingerprint, until);
         let reminded = prefs.expiry_reminded == format!("{}@{today}", key.fingerprint);
         if !soon || quiet || reminded {
             continue;
@@ -45,10 +45,19 @@ fn due_keys(keys: &[OwnKey], accounts: &[(String, String, ComposePrefs)], now: i
     due
 }
 
-fn in_days(seconds: i64) -> String {
-    match (seconds + DAY - 1) / DAY {
+/// The local date of `t`, in days since 1970-01-01.
+fn local_day(t: i64) -> i64 {
+    glib::DateTime::from_unix_local(t)
+        .and_then(|d| glib::DateTime::from_utc(d.year(), d.month(), d.day_of_month(), 0, 0, 0.0))
+        .map_or(t, |d| d.to_unix())
+        .div_euclid(DAY)
+}
+
+/// When `until` is, counted in calendar days from `now`.
+fn in_days(now: i64, until: i64) -> String {
+    match local_day(until) - local_day(now) {
         ..=0 => "today".into(),
-        1 => "in 1 day".into(),
+        1 => "tomorrow".into(),
         n => format!("in {n} days"),
     }
 }
@@ -108,19 +117,19 @@ impl Window {
             });
             return;
         }
-        let heading = if due.len() == 1 { "Signing Key Expires Soon" } else { "Signing Keys Expire Soon" };
+        let heading = if due.len() == 1 { "Signing key expires soon" } else { "Signing keys expire soon" };
         let dialog = adw::AlertDialog::new(Some(heading), None);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 18);
         let mut checks = Vec::new();
         let at = now();
         for d in &due {
-            let names: Vec<&str> = d.accounts.iter().map(|(_, n)| n.as_str()).collect();
+            let names: Vec<String> = d.accounts.iter().map(|(_, n)| n.clone()).collect();
             let text = format!(
                 "Key {} ({}) for {} expires {}, on {}.",
                 crate::viewer::short_key(&d.key.fingerprint),
                 d.key.user_id,
-                names.join(", "),
-                in_days(d.until - at),
+                super::unified::join_names(&names),
+                in_days(at, d.until),
                 crate::clock::day(d.until)
             );
             let item = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -143,7 +152,8 @@ impl Window {
                     crate::preferences::save_compose(uid, |p| {
                         p.expiry_reminded = format!("{}@{day}", d.key.fingerprint);
                         if quiet {
-                            p.quiet_expiries.push(ComposePrefs::expiry_tag(&d.key.fingerprint, d.until));
+                            // Other tags are for earlier expiries or other keys.
+                            p.quiet_expiries = vec![ComposePrefs::expiry_tag(&d.key.fingerprint, d.until)];
                         }
                     });
                 }
@@ -202,8 +212,9 @@ mod tests {
 
     #[test]
     fn day_counts() {
-        assert_eq!(in_days(0), "today");
-        assert_eq!(in_days(1), "in 1 day");
-        assert_eq!(in_days(DAY + 1), "in 2 days");
+        let at = |day: i32, hour: i32| glib::DateTime::from_local(2026, 12, day, hour, 0, 0.0).unwrap().to_unix();
+        assert_eq!(in_days(at(11, 1), at(11, 23)), "today");
+        assert_eq!(in_days(at(11, 23), at(12, 1)), "tomorrow");
+        assert_eq!(in_days(at(11, 23), at(14, 0)), "in 3 days");
     }
 }

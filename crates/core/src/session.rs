@@ -536,7 +536,7 @@ mod gmail_tests {
         assert_eq!(gmail_sent(&english, &none).as_deref(), Some("[Gmail]/Sent Mail"));
         let german = gmail(&["[Google Mail]/Entwürfe", "[Google Mail]/Gesendet"]);
         assert_eq!(gmail_sent(&german, &none).as_deref(), Some("[Google Mail]/Gesendet"));
-        // Labels of the user's own are not Sent.
+        // A label the user made is not Sent.
         assert_eq!(gmail_sent(&[folder("Sent Mail", Vec::new())], &none), None);
         // The Nepali translation names Trash; a folder with a role is
         // passed over.

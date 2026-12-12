@@ -503,7 +503,7 @@ impl Window {
             filter_empty.add_css_class("compact");
             let unified_empty = adw::StatusPage::builder()
                 .icon_name("salutations-inbox-symbolic")
-                .title("No Accounts Included")
+                .title("No accounts included")
                 .description("Turn on “Include in Unified Inbox” for an account in Preferences")
                 .visible(false)
                 .build();

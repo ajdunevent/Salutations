@@ -313,7 +313,7 @@ pub fn show(
         .active(settings.plain_monospace)
         .build();
     let marks = adw::SwitchRow::builder()
-        .title("Show all markdown formatting marks")
+        .title("Show all Markdown formatting marks")
         .subtitle("Otherwise they show only where the cursor is")
         .active(settings.show_markdown_marks)
         .build();
@@ -1036,7 +1036,7 @@ fn key_picker(parent: &impl IsA<gtk::Widget>, keys: &[OwnKey], current: Option<&
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::new());
     view.set_content(Some(&gtk::ScrolledWindow::builder().child(&column).propagate_natural_height(true).build()));
-    let dialog = adw::Dialog::builder().title("Signing Key").content_width(480).child(&view).build();
+    let dialog = adw::Dialog::builder().title("Signing key").content_width(480).child(&view).build();
     let d = dialog.clone();
     list.connect_row_activated(move |_, r| {
         if let Some(choice) = choices.get(r.index() as usize) {
@@ -1055,7 +1055,7 @@ fn encryption_group(account: &Account) -> adw::PreferencesGroup {
     let uid = account.uid.clone();
     let group = adw::PreferencesGroup::builder().title("Encryption").build();
     let key = adw::ActionRow::builder().title("Signing key").subtitle("None").build();
-    let select = gtk::Button::builder().label("Select Key…").valign(gtk::Align::Center).build();
+    let select = gtk::Button::builder().label("Select key…").valign(gtk::Align::Center).build();
     key.add_suffix(&select);
     key.set_activatable_widget(Some(&select));
     group.add(&key);
@@ -1104,22 +1104,25 @@ fn encryption_group(account: &Account) -> adw::PreferencesGroup {
             save_compose(&uid, |p| p.expiry_warning_days = days);
         });
     }
-    let quiet = adw::ActionRow::builder().build();
-    let turn_on = gtk::Button::builder().label("Turn On").valign(gtk::Align::Center).build();
+    let quiet = adw::ActionRow::builder().visible(false).build();
+    let turn_on = gtk::Button::builder().label("Turn on").valign(gtk::Align::Center).build();
     quiet.add_suffix(&turn_on);
     group.add(&quiet);
+    // The keys are listed by gpg, so the rows fill in once it answers.
+    let keys: Rc<RefCell<Vec<OwnKey>>> = Rc::default();
     let show_quiet = {
-        let (quiet, uid) = (quiet.clone(), uid.clone());
+        let (quiet, uid, keys) = (quiet.clone(), uid.clone(), keys.clone());
         Rc::new(move |fingerprint: Option<&str>| {
             let prefs = Settings::get().compose_for(&uid);
-            let off = fingerprint.filter(|f| prefs.quiets(f));
+            let keys = keys.borrow();
+            let until = |f: &str| keys.iter().find(|k| k.fingerprint.eq_ignore_ascii_case(f)).and_then(|k| k.usable_until);
+            let off = fingerprint.filter(|f| until(f).is_some_and(|t| prefs.quiets(f, t)));
             quiet.set_visible(off.is_some());
             if let Some(f) = off {
                 quiet.set_title(&format!("Reminders off for {}", crate::viewer::short_key(f)));
             }
         })
     };
-    show_quiet(prefs.signing_key.as_deref());
     {
         let (uid, quiet) = (uid.clone(), quiet.clone());
         turn_on.connect_clicked(move |_| {
@@ -1139,11 +1142,9 @@ fn encryption_group(account: &Account) -> adw::PreferencesGroup {
         d.set_sensitive(has_key);
     }
 
-    // The keys are listed by gpg, so the row fills in once it answers.
-    let keys: Rc<RefCell<Vec<OwnKey>>> = Rc::default();
     let chosen = Rc::new(RefCell::new(prefs.signing_key.clone()));
     {
-        let (key, keys, chosen) = (key.downgrade(), keys.clone(), chosen.clone());
+        let (key, keys, chosen, show_quiet) = (key.downgrade(), keys.clone(), chosen.clone(), show_quiet.clone());
         glib::spawn_future_local(async move {
             let listed = gio::spawn_blocking(salutations_core::crypto::list_own_keys_sync)
                 .await
@@ -1153,6 +1154,7 @@ fn encryption_group(account: &Account) -> adw::PreferencesGroup {
                 Ok(listed) => {
                     *keys.borrow_mut() = listed;
                     key.set_subtitle(&key_summary(&keys.borrow(), chosen.borrow().as_deref()));
+                    show_quiet(chosen.borrow().as_deref());
                 }
                 // Without gpg's reason a failed listing looks like a missing key.
                 Err(why) => key.set_subtitle(&format!("Cannot list keys: {}", glib::markup_escape_text(&why))),

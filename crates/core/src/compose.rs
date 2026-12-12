@@ -620,14 +620,14 @@ fn quoted(depth: usize, text: &str) -> String {
 
 // Markdown
 
-/// Renders Markdown to an HTML document. Line breaks are kept, as people
-/// expect in mail, and HTML written in the text is shown as text.
 /// The extensions messages are written with; the editor's mark hiding
 /// reads the text with the same ones.
 const MARKDOWN: pulldown_cmark::Options = pulldown_cmark::Options::ENABLE_TABLES
     .union(pulldown_cmark::Options::ENABLE_STRIKETHROUGH)
     .union(pulldown_cmark::Options::ENABLE_TASKLISTS);
 
+/// Renders Markdown to an HTML document. Line breaks are kept, as people
+/// expect in mail, and HTML written in the text is shown as text.
 pub fn markdown_html(text: &str) -> String {
     markdown_html_with(text, &[])
 }
@@ -1771,7 +1771,7 @@ mod tests {
         assert_eq!(marks("~~gone~~"), vec![(0, 2), (6, 8)]);
         assert_eq!(styles("`code`"), vec![(1, 5, StyleKind::Code)]);
         assert_eq!(marks("`code`"), vec![(0, 1), (5, 6)]);
-        // Character offsets, not bytes.
+        // Character offsets.
         assert_eq!(marks("é **ü**"), vec![(2, 4), (5, 7)]);
         // Every mark of nested emphasis hides.
         let mut nested = marks("***x***");

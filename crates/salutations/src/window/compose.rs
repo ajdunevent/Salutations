@@ -385,16 +385,18 @@ impl Window {
             match key {
                 Some(k) if k.usable_at(now) => {
                     this.composer_key_until.set(k.usable_until);
-                    this.watch_composer_key();
+                    if k.usable_until.is_some() {
+                        this.watch_composer_key();
+                    }
                 }
                 k => this.composer.key_unusable(&key_problem(k.as_ref(), &signer)),
             }
         });
     }
 
-    /// Checks the open composer's key again once its expiry passes. The
-    /// wall clock is compared each minute: GLib's timers pause while the
-    /// computer sleeps.
+    /// Checks the open composer's key again once its expiry passes, until
+    /// the composer closes or the key has no expiry. The wall clock is
+    /// compared each minute: GLib's timers pause while the computer sleeps.
     fn watch_composer_key(self: &Rc<Self>) {
         if self.composer_key_watch.get() {
             return;
@@ -403,9 +405,12 @@ impl Window {
         let weak = Rc::downgrade(self);
         glib::timeout_add_seconds_local(60, move || {
             let Some(this) = weak.upgrade() else { return glib::ControlFlow::Break };
-            let due = this.composer_key_until.get().is_some_and(|t| glib::real_time() / 1_000_000 >= t);
             let account = this.compose.borrow().as_ref().map(|c| c.account.clone());
-            if let (true, Some(account)) = (due, account) {
+            let (Some(until), Some(account)) = (this.composer_key_until.get(), account) else {
+                this.composer_key_watch.set(false);
+                return glib::ControlFlow::Break;
+            };
+            if glib::real_time() / 1_000_000 >= until {
                 // Rechecked with gpg in case the key was extended.
                 this.check_composer_key(&account, &this.composer.outgoing().message_id);
             }
@@ -696,7 +701,7 @@ impl Window {
             return;
         }
         let dialog = adw::AlertDialog::new(Some("Send without a subject?"), Some("This message has no subject."));
-        dialog.add_responses(&[("subject", "_Add Subject"), ("send", "_Send Anyway")]);
+        dialog.add_responses(&[("subject", "_Add subject"), ("send", "_Send anyway")]);
         dialog.set_response_appearance("subject", adw::ResponseAppearance::Suggested);
         dialog.set_default_response(Some("subject"));
         dialog.set_close_response("subject");
@@ -740,8 +745,8 @@ impl Window {
 
     /// Each recipient with whether the keyring has a usable key for them.
     async fn key_statuses(&self, emails: &[String]) -> Vec<(String, bool)> {
-        let (ctx, asked) = (self.gpg.clone(), emails.to_vec());
-        let missing = gio::spawn_blocking(move || crypto::missing_keys_sync(&ctx, &asked)).await.unwrap_or_default();
+        let asked = emails.to_vec();
+        let missing = gio::spawn_blocking(move || crypto::missing_keys_sync(&asked)).await.unwrap_or_default();
         emails.iter().map(|e| (e.clone(), !missing.contains(e))).collect()
     }
 

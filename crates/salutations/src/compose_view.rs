@@ -36,6 +36,21 @@ pub enum Ornament {
     Table { pipes: Vec<(usize, f32, f32)>, rows: Vec<usize>, header: Option<usize> },
 }
 
+impl Ornament {
+    /// The first and last offsets it is drawn beside.
+    fn span(&self) -> (usize, usize) {
+        match self {
+            Ornament::Bullet { at, .. } | Ornament::Task { at, .. } => (*at, *at),
+            Ornament::Quote { line, .. } | Ornament::Rule { line } => (*line, *line),
+            Ornament::Code { start, end } => (*start, *end),
+            Ornament::Table { pipes, rows, header } => {
+                let all = || pipes.iter().map(|p| p.0).chain(rows.iter().copied()).chain(*header);
+                (all().min().unwrap_or(0), all().max().unwrap_or(0))
+            }
+        }
+    }
+}
+
 type Callback<T> = RefCell<Option<Box<dyn Fn(T)>>>;
 
 mod imp {
@@ -152,6 +167,21 @@ mod imp {
             (view.base_left_margin() as f32, (rect.x() + rect.width() - view.right_margin()) as f32)
         }
 
+        /// The ornaments beside the lines in view.
+        fn shown(&self) -> Vec<Ornament> {
+            let view = self.obj();
+            let rect = view.visible_rect();
+            let top = view.iter_at_location(rect.x(), rect.y()).map_or(0, |mut i| {
+                i.set_line_offset(0);
+                i.offset() as usize
+            });
+            let bottom = view.iter_at_location(rect.x(), rect.y() + rect.height()).map_or(usize::MAX, |mut i| {
+                i.forward_to_line_end();
+                i.offset() as usize
+            });
+            self.ornaments.borrow().iter().filter(|o| o.span().1 >= top && o.span().0 <= bottom).cloned().collect()
+        }
+
         fn colors(&self) -> (gdk::RGBA, gdk::RGBA, gdk::RGBA) {
             let fg = self.obj().color();
             let with = |a: f32| gdk::RGBA::new(fg.red(), fg.green(), fg.blue(), a);
@@ -174,7 +204,7 @@ mod imp {
         fn draw_below(&self, snapshot: &gtk::Snapshot) {
             let (_, _, fill) = self.colors();
             let (left, right) = self.column();
-            for o in self.ornaments.borrow().iter() {
+            for o in &self.shown() {
                 if let Ornament::Code { start, end } = o {
                     let (top, _) = self.line_y(*start);
                     let (y, h) = self.line_y(*end);
@@ -192,7 +222,7 @@ mod imp {
             let accent = adw::StyleManager::default().accent_color_rgba();
             let (left, right) = self.column();
             let mut boxes = Vec::new();
-            for o in self.ornaments.borrow().iter() {
+            for o in &self.shown() {
                 match o {
                     Ornament::Bullet { at, depth } => {
                         let loc = self.obj().iter_location(&self.iter(*at));

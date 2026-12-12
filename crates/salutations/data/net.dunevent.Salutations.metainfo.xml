@@ -70,6 +70,13 @@
   </screenshots>
 
   <releases>
+    <release version="0.7.4" date="2026-12-11">
+      <description>
+        <p>The composer stays quick with Markdown on in long messages, such as a reply quoting a long thread.</p>
+        <p>A key counts as revoked only when gpg has verified the revocation. The reminder that a signing key expires soon counts calendar days, so a key expiring early tomorrow says "tomorrow", and lists the accounts with serial commas. After a silenced key is extended, its account no longer says reminders are off.</p>
+        <p>Dialogs, buttons, and settings that were in title case are now in sentence case.</p>
+      </description>
+    </release>
     <release version="0.7.3" date="2026-12-11">
       <description>
         <p>When the Unified Inbox is turned on, Salutations opens to it and stays there, even when accounts are still starting up after logging in. It can be turned on with any number of accounts. An account that starts up late no longer goes missing from the sidebar until Salutations restarts.</p>

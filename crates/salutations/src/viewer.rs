@@ -236,10 +236,9 @@ fn label(classes: &[&str]) -> gtk::Label {
     l
 }
 
-/// The last 16 hex digits of a fingerprint or key ID, in groups of four.
-/// Error for a hard revocation or a message sent after a soft one; warning
-/// when the send time is unknown; the usual line with the retirement date
-/// when sent before it.
+/// The banner: error for a hard revocation or a message sent after a soft
+/// one; warning when the send time is unknown; the usual line with the
+/// retirement date when sent before it.
 fn revoked_banner(encrypted: bool, s: &crypto::Signature, who: &str) -> (&'static str, String, Option<&'static str>) {
     use crypto::RevocationReason as R;
     let Some(r) = &s.revocation else { unreachable!("called for revoked keys") };

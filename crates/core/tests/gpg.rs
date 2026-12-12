@@ -33,7 +33,7 @@ fn sign_encrypt_round_trip() {
 
     camel::init(&home, false).unwrap();
     let ctx = crypto::context_with(None);
-    assert!(crypto::missing_keys_sync(&ctx, &["bob@example.org".into(), "carol@example.org".into()]) == vec!["carol@example.org".to_string()]);
+    assert!(crypto::missing_keys_sync(&["bob@example.org".into(), "carol@example.org".into()]) == vec!["carol@example.org".to_string()]);
 
     let out = Outgoing {
         from: Address { name: Some("Alice".into()), email: "alice@example.org".into() },

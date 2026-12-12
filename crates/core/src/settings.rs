@@ -103,7 +103,8 @@ pub struct ComposePrefs {
     pub attach_key: AttachKey,
     /// Days before the signing key expires to start reminding; 0 is never.
     pub expiry_warning_days: u32,
-    /// Expiries not to remind about again, from [`ComposePrefs::expiry_tag`].
+    /// The signing key's expiry not to remind about again, from
+    /// [`ComposePrefs::expiry_tag`]; at most one.
     pub quiet_expiries: Vec<String>,
     /// The last reminder: the key's fingerprint and the day, as
     /// "FINGERPRINT@YYYY-MM-DD".
@@ -117,9 +118,10 @@ impl ComposePrefs {
         format!("{fingerprint}@{until}")
     }
 
-    /// Reminders about `fingerprint` were turned off for some expiry.
-    pub fn quiets(&self, fingerprint: &str) -> bool {
-        self.quiet_expiries.iter().any(|t| t.split_once('@').is_some_and(|(f, _)| f.eq_ignore_ascii_case(fingerprint)))
+    /// Reminders about `fingerprint` expiring at `until` were turned off.
+    pub fn quiets(&self, fingerprint: &str, until: i64) -> bool {
+        let tag = Self::expiry_tag(fingerprint, until);
+        self.quiet_expiries.iter().any(|t| t.eq_ignore_ascii_case(&tag))
     }
 }
 

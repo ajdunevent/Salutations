@@ -1,7 +1,7 @@
 //! Markdown in the composer shown formatted. Emphasis, strikethrough, code,
 //! and heading sizes are text tags; list markers, quote marks, rules, and
 //! table pipes give way to what [`ComposeView`] draws; and the marks of the
-//! construct or line at the cursor show for editing. "Show all markdown
+//! construct or line at the cursor show for editing. "Show all Markdown
 //! formatting marks" keeps every mark and draws nothing.
 //!
 //! Hidden marks are shrunk to no size. The `invisible` property makes GTK
@@ -47,7 +47,6 @@ const LINK: &str = "md-link";
 const RELATIVE_LINK: &str = "md-relative-link";
 /// Heading sizes, H1 first.
 const HEADING_SCALES: [f64; 6] = [1.6, 1.4, 1.25, 1.15, 1.05, 1.0];
-/// How far each list level indents its text.
 const LIST_STEP: i32 = 24;
 
 pub struct MarkdownMarks {
@@ -58,8 +57,52 @@ pub struct MarkdownMarks {
     markdown: Cell<bool>,
     /// Padding and paragraph tags made so far, by name.
     made: RefCell<HashSet<String>>,
+    /// The tags the text alone calls for, from the last edit.
+    statics: RefCell<Tags>,
+    /// The tags of the pass being laid out.
+    want: RefCell<Tags>,
     /// The first line of the list item holding the cursor.
     item: Cell<Option<usize>>,
+}
+
+/// Ranges by tag name, as character offsets.
+type Tags = HashMap<String, Vec<(usize, usize)>>;
+
+/// `ranges` sorted, with overlapping and touching ones joined.
+fn merged(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    ranges.retain(|(a, b)| a < b);
+    ranges.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (a, b) in ranges {
+        match out.last_mut() {
+            Some(last) if a <= last.1 => last.1 = last.1.max(b),
+            _ => out.push((a, b)),
+        }
+    }
+    out
+}
+
+/// The parts of `a` outside `b`; both sorted and disjoint.
+fn subtract(a: &[(usize, usize)], b: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut j = 0;
+    for &(mut start, end) in a {
+        while j < b.len() && b[j].1 <= start {
+            j += 1;
+        }
+        let mut k = j;
+        while k < b.len() && b[k].0 < end {
+            if b[k].0 > start {
+                out.push((start, b[k].0));
+            }
+            start = start.max(b[k].1);
+            k += 1;
+        }
+        if start < end {
+            out.push((start, end));
+        }
+    }
+    out
 }
 
 fn style_tag(kind: StyleKind) -> String {
@@ -132,6 +175,8 @@ impl MarkdownMarks {
             layout: RefCell::default(),
             markdown: Cell::new(false),
             made: RefCell::default(),
+            statics: RefCell::default(),
+            want: RefCell::default(),
             item: Cell::new(None),
         });
         let weak = Rc::downgrade(&this);
@@ -162,17 +207,51 @@ impl MarkdownMarks {
         (self.buffer.iter_at_offset(start as i32), self.buffer.iter_at_offset(end as i32))
     }
 
-    fn tag(&self, name: &str, (start, end): (usize, usize)) {
-        if start < end {
-            let (a, b) = self.range(start, end);
-            self.buffer.apply_tag_by_name(name, &a, &b);
+    fn tag(&self, name: &str, range: (usize, usize)) {
+        if range.0 < range.1 {
+            self.want.borrow_mut().entry(name.to_string()).or_default().push(range);
         }
     }
 
-    fn clear(&self, names: impl IntoIterator<Item = String>) {
-        let (start, end) = self.buffer.bounds();
+    /// Where `tag` is in the buffer.
+    fn tagged(&self, tag: &gtk::TextTag) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut iter = self.buffer.start_iter();
+        if !iter.has_tag(tag) && !iter.forward_to_tag_toggle(Some(tag)) {
+            return out;
+        }
+        loop {
+            let start = iter.offset() as usize;
+            iter.forward_to_tag_toggle(Some(tag));
+            out.push((start, iter.offset() as usize));
+            if !iter.forward_to_tag_toggle(Some(tag)) {
+                return out;
+            }
+        }
+    }
+
+    /// Gives the buffer the pass's tags, changing only what differs: each
+    /// change lays its lines out again.
+    fn commit(&self) {
+        let mut want = self.want.take();
+        let table = self.buffer.tag_table();
+        let names: HashSet<String> = Self::static_tags()
+            .chain([HIDDEN, PIPE, RULE_LINE, DEFINITION, REFERENCE].map(String::from))
+            .chain(self.made.borrow().iter().cloned())
+            .chain(want.keys().cloned())
+            .collect();
         for name in names {
-            self.buffer.remove_tag_by_name(&name, &start, &end);
+            let Some(tag) = table.lookup(&name) else { continue };
+            let now = self.tagged(&tag);
+            let wanted = merged(want.remove(&name).unwrap_or_default());
+            for (start, end) in subtract(&now, &wanted) {
+                let (a, b) = self.range(start, end);
+                self.buffer.remove_tag(&tag, &a, &b);
+            }
+            for (start, end) in subtract(&wanted, &now) {
+                let (a, b) = self.range(start, end);
+                self.buffer.apply_tag(&tag, &a, &b);
+            }
         }
     }
 
@@ -194,8 +273,17 @@ impl MarkdownMarks {
         let warning = gdk::RGBA::parse(if dark { "#f8e45c" } else { "#9c6e03" }).unwrap_or(fg);
         let table = self.buffer.tag_table();
         let set = |name: &str, color: gdk::RGBA| {
-            if let Some(tag) = table.lookup(name) {
+            if let Some(tag) = table.lookup(name)
+                && tag.foreground_rgba().as_ref() != Some(&color)
+            {
                 tag.set_foreground_rgba(Some(&color));
+            }
+        };
+        let set_background = |name: &str, color: gdk::RGBA| {
+            if let Some(tag) = table.lookup(name)
+                && tag.background_rgba().as_ref() != Some(&color)
+            {
+                tag.set_background_rgba(Some(&color));
             }
         };
         set(BASE, fg);
@@ -207,18 +295,14 @@ impl MarkdownMarks {
         }
         set(DIM, with(0.5));
         set(DEFINITION, with(0.5));
-        if let Some(tag) = table.lookup(REFERENCE) {
-            let accent = manager.accent_color().to_rgba();
-            tag.set_background_rgba(Some(&gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 0.2)));
-        }
+        let accent = manager.accent_color().to_rgba();
+        set_background(REFERENCE, gdk::RGBA::new(accent.red(), accent.green(), accent.blue(), 0.2));
         set(LINK, manager.accent_color().to_standalone_rgba(dark));
         set(RELATIVE_LINK, warning);
-        if let Some(tag) = table.lookup("md-code") {
-            tag.set_background_rgba(Some(&with(0.08)));
-        }
+        set_background("md-code", with(0.08));
     }
 
-    /// A tag made on first use, and remembered for clearing.
+    /// A tag made on first use, and remembered for [`Self::commit`].
     fn made_tag(&self, name: String, build: impl FnOnce() -> gtk::TextTag) -> String {
         let table = self.buffer.tag_table();
         if table.lookup(&name).is_none() {
@@ -285,7 +369,8 @@ impl MarkdownMarks {
     /// After an edit or a change of format. `text` is the buffer's whole
     /// text, with a character for each image, so offsets match.
     pub fn text_changed(self: &Rc<Self>, text: &str, markdown: bool) {
-        self.clear(Self::static_tags());
+        self.want.borrow_mut().clear();
+        self.statics.borrow_mut().clear();
         self.markdown.set(markdown);
         *self.text.borrow_mut() = text.to_string();
         if !markdown {
@@ -298,8 +383,7 @@ impl MarkdownMarks {
             self.tag(&style_tag(s.kind), (s.start, s.end));
         }
         self.paint();
-        let (start, end) = self.buffer.bounds();
-        self.buffer.apply_tag_by_name(BASE, &start, &end);
+        self.tag(BASE, (0, text.chars().count()));
         for item in &layout.blocks.items {
             self.tag(MARKER, item.marker);
         }
@@ -317,6 +401,7 @@ impl MarkdownMarks {
             }
         }
         *self.layout.borrow_mut() = layout;
+        *self.statics.borrow_mut() = self.want.take();
         self.cursor_moved();
     }
 
@@ -324,7 +409,6 @@ impl MarkdownMarks {
     /// cursor's line: "-" under text starts one, and "- item" makes it a
     /// list instead.
     fn style_headings(&self, at: usize) {
-        self.clear((1..=HEADING_SCALES.len()).map(|n| format!("md-h{n}")));
         let chars: Vec<char> = self.text.borrow().chars().collect();
         for s in &self.layout.borrow().styles {
             let StyleKind::Heading(_) = s.kind else { continue };
@@ -343,10 +427,13 @@ impl MarkdownMarks {
 
     /// Lays out every mark and drawing for the cursor where it is.
     pub fn cursor_moved(self: &Rc<Self>) {
-        let made: Vec<String> = self.made.borrow_mut().drain().collect();
-        self.clear(made.into_iter().chain([HIDDEN, PIPE, RULE_LINE, DEFINITION, REFERENCE].map(String::from)));
+        *self.want.borrow_mut() = self.statics.borrow().clone();
+        self.place_marks();
+        self.commit();
+    }
+
+    fn place_marks(self: &Rc<Self>) {
         if !self.markdown.get() {
-            self.clear((1..=HEADING_SCALES.len()).map(|n| format!("md-h{n}")));
             self.view.set_empty_line_margin(0);
             self.view.set_ornaments(Vec::new());
             self.view.set_content_width(0);
@@ -482,7 +569,10 @@ impl MarkdownMarks {
             }
         }
         if let Some(tag) = self.buffer.tag_table().lookup(RULE_LINE) {
-            tag.set_pixels_above_lines(self.line_height("-", 1.0) - self.line_height("-", 0.0));
+            let above = self.line_height("-", 1.0) - self.line_height("-", 0.0);
+            if tag.pixels_above_lines() != above {
+                tag.set_pixels_above_lines(above);
+            }
         }
         for r in &blocks.rules {
             if !on_line(*r) {
@@ -579,7 +669,7 @@ impl MarkdownMarks {
         for n in 0..self.buffer.line_count() {
             let Some(line) = self.buffer.iter_at_line(n) else { continue };
             let next = self.buffer.iter_at_line(n + 1).unwrap_or_else(|| self.buffer.end_iter());
-            let start = line.offset() as usize;
+            let (start, end) = (line.offset() as usize, next.offset() as usize);
             let in_table = tables.iter().any(|(a, b)| (*a..=*b).contains(&start));
             let (left, hang) = lines.get(&start).copied().unwrap_or((0, 0));
             let right = (overflow > 0 && !in_table).then_some(base_right + overflow);
@@ -589,7 +679,7 @@ impl MarkdownMarks {
                 // Pango's negative indent indents the lines after the first,
                 // so the margin moves left and the indent restores it.
                 let name = self.paragraph_tag(base_left + left - hang, -hang, right);
-                self.buffer.apply_tag_by_name(&name, &line, &next);
+                self.tag(&name, (start, end));
             }
         }
         self.view.set_empty_line_margin(last_left);
@@ -675,9 +765,19 @@ impl MarkdownMarks {
 mod tests {
     use super::*;
 
+    #[test]
+    fn range_arithmetic() {
+        assert_eq!(merged(vec![(5, 7), (0, 2), (2, 3), (6, 9), (4, 4)]), vec![(0, 3), (5, 9)]);
+        assert_eq!(subtract(&[(0, 10), (12, 14)], &[(2, 3), (5, 13)]), vec![(0, 2), (3, 5), (13, 14)]);
+        assert_eq!(subtract(&[(0, 4)], &[]), vec![(0, 4)]);
+        assert_eq!(subtract(&[(2, 4)], &[(0, 9)]), vec![]);
+    }
+
     /// Needs a display; run with `cargo test -p salutations hides_and_reveals
     /// -- --ignored`, under Broadway (`gtk4-broadwayd :5 &` and
     /// `GDK_BACKEND=broadway BROADWAY_DISPLAY=:5`) where there is none.
+    /// One test per process: gtk-rs panics when a second test thread
+    /// initializes GTK.
     #[test]
     #[ignore]
     fn hides_and_reveals() {
