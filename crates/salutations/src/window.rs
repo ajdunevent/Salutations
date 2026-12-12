@@ -402,10 +402,18 @@ impl Window {
                 .tooltip_text("Hide folders")
                 .build();
             list_header.pack_start(&toggle);
-            // Shows a spinner instead of its icon while a search runs.
+            // Shows a spinner instead of its icon while a search runs. A
+            // spinner grows to fill the space it is given, so it is held to
+            // the icon's size, centered.
             let search_icons = gtk::Stack::new();
             search_icons.add_named(&gtk::Image::from_icon_name("system-search-symbolic"), Some("icon"));
-            search_icons.add_named(&adw::Spinner::new(), Some("spinner"));
+            let search_spinner = adw::Spinner::builder()
+                .width_request(16)
+                .height_request(16)
+                .halign(gtk::Align::Center)
+                .valign(gtk::Align::Center)
+                .build();
+            search_icons.add_named(&search_spinner, Some("spinner"));
             let search_button = gtk::ToggleButton::builder().child(&search_icons).tooltip_text("Search").build();
             // A custom child loses the icon-button styling the other
             // header buttons get from their icon names.

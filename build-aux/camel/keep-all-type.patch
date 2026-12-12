@@ -1,0 +1,113 @@
+From 52818eab1d19837b2f0949aae1230e098d69fb7d Mon Sep 17 00:00:00 2001
+From: AJ Dunevent <aj@dunevent.net>
+Date: Fri, 11 Dec 2026 13:35:27 -0600
+Subject: [PATCH] IMAPx: Keep the "All" folder type in folder info
+
+Folder types advertised by the server are dropped from CamelFolderInfo,
+because they might not match what the user has set, and the UI could
+then highlight two Trash folders. The RFC 6154 "\All" attribute has no
+user setting to disagree with, thus keep it, to let applications
+recognize the folder holding all messages, like Gmail's "All Mail".
+
+Without the type, applications cannot tell Gmail's "All Mail" from its
+"Important" folder, both of which carry no other flag, and Gmail
+localizes their names.
+
+The Inbox, Trash and Junk types taken from the settings now replace
+the folder's type instead of being or-ed into it, which would otherwise
+mix their bits with the kept "All" type.
+---
+ src/camel/providers/imapx/camel-imapx-store.c | 37 ++++++++++++-------
+ 1 file changed, 24 insertions(+), 13 deletions(-)
+
+diff --git a/src/camel/providers/imapx/camel-imapx-store.c b/src/camel/providers/imapx/camel-imapx-store.c
+index 26032c0..c3676e4 100644
+--- a/src/camel/providers/imapx/camel-imapx-store.c
++++ b/src/camel/providers/imapx/camel-imapx-store.c
+@@ -305,6 +305,23 @@ imapx_store_settings_notify_cb (CamelSettings *settings,
+ 		camel_store_folder_info_stale (store);
+ }
+ 
++/* Do not inherit folder types, because those are advertised by the server,
++   while it might not always match what the user has set. In that case
++   there could be for example two Trash folders highlighted in the UI,
++   while only one of them would be the correct one. The "All" type has
++   no user setting to disagree with, thus it is kept, to let applications
++   recognize the folder holding all messages, like Gmail's "All Mail". */
++static CamelFolderInfoFlags
++imapx_store_server_folder_flags (guint32 flags)
++{
++	CamelFolderInfoFlags res = flags & ~CAMEL_FOLDER_TYPE_MASK;
++
++	if ((flags & CAMEL_FOLDER_TYPE_MASK) == CAMEL_FOLDER_TYPE_ALL)
++		res |= CAMEL_FOLDER_TYPE_ALL;
++
++	return res;
++}
++
+ static CamelFolderInfo *
+ imapx_store_build_folder_info (CamelIMAPXStore *imapx_store,
+                                const gchar *folder_path,
+@@ -315,11 +332,7 @@ imapx_store_build_folder_info (CamelIMAPXStore *imapx_store,
+ 	CamelFolderInfo *fi;
+ 	const gchar *name;
+ 
+-	/* Do not inherit folder types, because those are advertised by the server,
+-	   while it might not always match what the user has set. In that case
+-	   there could be for example two Trash folders highlighted in the UI,
+-	   while only one of them would be the correct one. */
+-	flags = flags & ~CAMEL_FOLDER_TYPE_MASK;
++	flags = imapx_store_server_folder_flags (flags);
+ 
+ 	store = CAMEL_STORE (imapx_store);
+ 	settings = camel_service_ref_settings (CAMEL_SERVICE (store));
+@@ -339,7 +352,7 @@ imapx_store_build_folder_info (CamelIMAPXStore *imapx_store,
+ 	if (camel_imapx_mailbox_is_inbox (fi->full_name)) {
+ 		fi->display_name = g_strdup (_("Inbox"));
+ 		fi->flags |= CAMEL_FOLDER_SYSTEM;
+-		fi->flags |= CAMEL_FOLDER_TYPE_INBOX;
++		fi->flags = (fi->flags & ~CAMEL_FOLDER_TYPE_MASK) | CAMEL_FOLDER_TYPE_INBOX;
+ 	} else {
+ 		fi->display_name = g_strdup (name);
+ 	}
+@@ -350,7 +363,7 @@ imapx_store_build_folder_info (CamelIMAPXStore *imapx_store,
+ 		trash_path = camel_imapx_settings_get_real_trash_path (
+ 			CAMEL_IMAPX_SETTINGS (settings));
+ 		if (g_strcmp0 (trash_path, folder_path) == 0)
+-			fi->flags |= CAMEL_FOLDER_TYPE_TRASH;
++			fi->flags = (fi->flags & ~CAMEL_FOLDER_TYPE_MASK) | CAMEL_FOLDER_TYPE_TRASH;
+ 	}
+ 
+ 	if ((camel_store_get_flags (store) & CAMEL_STORE_REAL_JUNK_FOLDER) != 0) {
+@@ -359,7 +372,7 @@ imapx_store_build_folder_info (CamelIMAPXStore *imapx_store,
+ 		junk_path = camel_imapx_settings_get_real_junk_path (
+ 			CAMEL_IMAPX_SETTINGS (settings));
+ 		if (g_strcmp0 (junk_path, folder_path) == 0)
+-			fi->flags |= CAMEL_FOLDER_TYPE_JUNK;
++			fi->flags = (fi->flags & ~CAMEL_FOLDER_TYPE_MASK) | CAMEL_FOLDER_TYPE_JUNK;
+ 	}
+ 
+ 	g_object_unref (settings);
+@@ -1351,16 +1364,14 @@ get_folder_info_offline (CamelStore *store,
+ 		fi->unread = si->unread;
+ 		fi->total = si->total;
+ 
+-		/* Do not inherit folder types, because those are advertised by the server,
+-		   while it might not always match what the user has set. In that case
+-		   there could be for example two Trash folders highlighted in the UI,
+-		   while only one of them would be the correct one. */
++		/* Types the user has set win over those advertised by the server;
++		   see imapx_store_server_folder_flags(). */
+ 		if ((fi->flags & CAMEL_FOLDER_TYPE_MASK) != 0) {
+ 			fi->flags =
+ 				(fi->flags & CAMEL_FOLDER_TYPE_MASK) |
+ 				(si->flags & ~CAMEL_FOLDER_TYPE_MASK);
+ 		} else {
+-			fi->flags = si->flags & ~CAMEL_FOLDER_TYPE_MASK;
++			fi->flags = imapx_store_server_folder_flags (si->flags);
+ 		}
+ 
+ 		/* blah, this gets lost somewhere, i can't be bothered finding out why */
+-- 
+2.43.0
+

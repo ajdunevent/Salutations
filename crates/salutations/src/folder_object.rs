@@ -137,6 +137,11 @@ fn folder_icon(flags: salutations_core::camel::FolderInfoFlags) -> &'static str 
         t if t == F::TYPE_TRASH.bits() => "user-trash-symbolic",
         t if t == F::TYPE_JUNK.bits() => "mail-mark-junk-symbolic",
         t if t == F::TYPE_ARCHIVE.bits() => "salutations-archive-symbolic",
+        // The server's "\All" mark, on the folder holding every message,
+        // such as Gmail's and Proton Mail Bridge's All Mail.
+        t if t == F::TYPE_ALL.bits() => "salutations-all-mail-symbolic",
+        // The server's "\Flagged" mark, on a folder of starred messages.
+        _ if flags.contains(F::FLAGGED) => "starred-symbolic",
         _ => "folder-symbolic",
     }
 }
@@ -145,4 +150,19 @@ fn folder_icon(flags: salutations_core::camel::FolderInfoFlags) -> &'static str 
 /// TRASH is 3 << 10 and contains INBOX's bit.
 fn folder_type(flags: salutations_core::camel::FolderInfoFlags) -> u32 {
     flags.bits() & (0x3f << 10)
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+    use salutations_core::camel::FolderInfoFlags as F;
+
+    #[test]
+    fn icons_from_server_marks() {
+        assert_eq!(folder_icon(F::TYPE_ALL | F::SUBSCRIBED), "salutations-all-mail-symbolic");
+        assert_eq!(folder_icon(F::FLAGGED | F::SUBSCRIBED), "starred-symbolic");
+        // A type wins over the flagged mark.
+        assert_eq!(folder_icon(F::TYPE_TRASH | F::FLAGGED), "user-trash-symbolic");
+        assert_eq!(folder_icon(F::SUBSCRIBED), "folder-symbolic");
+    }
 }
