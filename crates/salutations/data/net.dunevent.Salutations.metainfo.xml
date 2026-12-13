@@ -70,6 +70,12 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.1" date="2026-12-13">
+      <description>
+        <p>Deleting, renaming, or moving a label no longer leaves it on messages and in the label bar. An account whose labels finish opening after its first check no longer says labels are still being read until the next one.</p>
+        <p>Proton Mail Bridge accounts on a custom domain are recognized by the domain's mail records, checked at every start. Before those have been checked, Bridge is recognized by the greeting of Gluon, the mail library it is built on, so forks and renamed builds of Bridge count too.</p>
+      </description>
+    </release>
     <release version="0.8.0" date="2026-12-12">
       <description>
         <p>Gmail and Proton Mail Bridge accounts show labels as labels. Messages show theirs as pills, which remove the label when clicked, and labels are added from a picker with the Label button or the "l" key, where new labels can be made too. Clicking a label in the sidebar shows every message with it, and the label bar narrows any list to messages with all of the chosen labels. Labels are listed last in the sidebar.</p>

@@ -71,32 +71,31 @@ fn folder_type(n: &FolderNode) -> u32 {
 /// Fastmail's folder of messages waiting to be sent later; read only.
 pub const FASTMAIL_SCHEDULED: &str = "Scheduled";
 
-/// Proton's own address domains.
-const PROTON_DOMAINS: [&str; 4] = ["proton.me", "protonmail.com", "pm.me", "protonmail.ch"];
-
 /// The model the account's server calls for. `nodes` is the top of the
-/// folder tree, None before it has loaded. Proton is known by Bridge's
-/// placeholders, and with a custom domain also by a folder with a type.
-/// Fastmail's IMAP is the same either way, so `fastmail_labels` is the
-/// user's choice.
-pub fn detect(gmail: bool, fastmail_labels: bool, address: Option<&str>, nodes: Option<&[FolderNode]>) -> LabelModel {
+/// folder tree, None before it has loaded. Proton Mail Bridge is known by
+/// its placeholders on an account whose mail Proton receives
+/// (`proton_mail`, see `proton.rs`); until that is known, by a folder with
+/// a type beside them. Fastmail's IMAP is the same either way, so
+/// `fastmail_labels` is the user's choice.
+pub fn detect(gmail: bool, fastmail_labels: bool, proton_mail: Option<bool>, nodes: Option<&[FolderNode]>) -> LabelModel {
     if gmail {
         return LabelModel::Gmail;
     }
     if fastmail_labels {
         return LabelModel::Fastmail;
     }
-    let Some(nodes) = nodes else { return LabelModel::Folders };
-    let proton_address = address
-        .and_then(|a| a.rsplit_once('@'))
-        .is_some_and(|(_, d)| PROTON_DOMAINS.iter().any(|p| d.trim().eq_ignore_ascii_case(p)));
-    let placeholder = |name: &str| nodes.iter().any(|n| n.full_name == name && noselect(n));
-    let typed = nodes.iter().any(|n| folder_type(n) != 0);
-    if placeholder(PROTON_FOLDERS) && placeholder(PROTON_LABELS) && (proton_address || typed) {
-        LabelModel::ProtonBridge
-    } else {
-        LabelModel::Folders
+    match nodes {
+        Some(nodes) if bridge_placeholders(nodes) && proton_mail.unwrap_or_else(|| nodes.iter().any(|n| folder_type(n) != 0)) => {
+            LabelModel::ProtonBridge
+        }
+        _ => LabelModel::Folders,
     }
+}
+
+/// Proton Mail Bridge's "Folders" and "Labels", which hold no messages.
+pub fn bridge_placeholders(nodes: &[FolderNode]) -> bool {
+    let placeholder = |name: &str| nodes.iter().any(|n| n.full_name == name && noselect(n));
+    placeholder(PROTON_FOLDERS) && placeholder(PROTON_LABELS)
 }
 
 /// What a folder of a label account is.
@@ -821,18 +820,19 @@ mod tests {
     fn detection() {
         let proton = proton_tree();
         assert_eq!(detect(true, false, None, None), LabelModel::Gmail);
-        // Wherever Bridge runs, with a custom domain too.
-        assert_eq!(detect(false, false, Some("me@proton.me"), Some(&proton)), LabelModel::ProtonBridge);
-        assert_eq!(detect(false, false, Some("me@example.org"), Some(&proton)), LabelModel::ProtonBridge);
+        assert_eq!(detect(false, false, Some(true), Some(&proton)), LabelModel::ProtonBridge);
+        // Placeholders from a server that is not Proton's.
+        assert_eq!(detect(false, false, Some(false), Some(&proton)), LabelModel::Folders);
+        // Not known yet: a folder with a type beside the placeholders.
+        assert_eq!(detect(false, false, None, Some(&proton)), LabelModel::ProtonBridge);
         let untyped: Vec<FolderNode> =
             proton.iter().map(|n| FolderNode { flags: F::from_bits_retain(n.flags.bits() & !(0x3f << 10)), ..n.clone() }).collect();
-        assert_eq!(detect(false, false, Some("me@PM.me"), Some(&untyped)), LabelModel::ProtonBridge);
-        assert_eq!(detect(false, false, Some("me@example.org"), Some(&untyped)), LabelModel::Folders);
+        assert_eq!(detect(false, false, None, Some(&untyped)), LabelModel::Folders);
         // Lookalikes: a "Labels" that holds messages.
         let plain = vec![node("INBOX", F::TYPE_INBOX), node("Labels", F::empty()), node("Folders", F::NOSELECT)];
-        assert_eq!(detect(false, false, Some("me@proton.me"), Some(&plain)), LabelModel::Folders);
-        assert_eq!(detect(false, false, Some("me@proton.me"), None), LabelModel::Folders);
-        assert_eq!(detect(false, true, Some("me@example.org"), None), LabelModel::Fastmail);
+        assert_eq!(detect(false, false, Some(true), Some(&plain)), LabelModel::Folders);
+        assert_eq!(detect(false, false, Some(true), None), LabelModel::Folders);
+        assert_eq!(detect(false, true, None, None), LabelModel::Fastmail);
     }
 
     fn classes(model: LabelModel, tree: &[FolderNode], special: &SpecialFolders) -> Vec<(String, Class)> {

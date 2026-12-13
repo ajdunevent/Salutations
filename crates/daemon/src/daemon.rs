@@ -542,7 +542,7 @@ impl Daemon {
 
     /// The account's folder tree as Camel last knew it, classified anew,
     /// to the window.
-    async fn send_tree(self: &Rc<Self>, a: &Rc<AccountState>) {
+    pub(crate) async fn send_tree(self: &Rc<Self>, a: &Rc<AccountState>) {
         if let Some(store) = a.store()
             && let Ok(nodes) = self.engine.session.folders_future(&store, false).await
         {

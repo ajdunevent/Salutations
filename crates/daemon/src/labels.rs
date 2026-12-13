@@ -35,6 +35,13 @@ pub(crate) struct LabelState {
     /// Messages whose copies changed since the last event.
     pending: RefCell<HashSet<u64>>,
     emitting: Cell<bool>,
+    /// The server's greeting was Gluon's: asked once a session.
+    gluon: Cell<Option<Option<bool>>>,
+    /// Folders were let go for a rename, move, or delete: the next tree
+    /// is applied even if it is the same.
+    released: Cell<bool>,
+    /// Folders were opened while a pass ran, so another pass follows.
+    pass_again: Cell<bool>,
 }
 
 impl LabelState {
@@ -55,15 +62,51 @@ impl Daemon {
     /// catalogued ones not yet open. True when the layout changed.
     pub(crate) fn update_labels(self: &Rc<Self>, acct: &Rc<AccountState>, nodes: &[camel::FolderNode]) -> bool {
         let fastmail_labels = acct.account.is_fastmail() && Settings::get().organizes_by_labels(acct.uid());
-        let model = labels::detect(acct.account.is_gmail(), fastmail_labels, acct.account.address.as_deref(), Some(nodes));
+        let address = acct.account.address.clone().unwrap_or_default();
+        let known = salutations_core::proton::known(&address);
+        let mut proton_mail = known;
+        // Only a tree that could be Bridge's sends the domain to DNS.
+        if labels::bridge_placeholders(nodes) {
+            let (this, a) = (self.clone(), acct.clone());
+            glib::spawn_future_local(async move {
+                if salutations_core::proton::look_up(&address).await.is_some_and(|p| Some(p) != known) {
+                    this.send_tree(&a).await;
+                }
+            });
+            if known.is_none() {
+                proton_mail = self.gluon(acct);
+            }
+        }
+        let model = labels::detect(acct.account.is_gmail(), fastmail_labels, proton_mail, Some(nodes));
         let special = acct.special().unwrap_or_default();
         let layout = Layout::new(model, labels::classify(model, nodes, &special));
         self.apply_layout(acct, layout)
     }
 
+    /// Whether the account's server greeted as Gluon, asked once a session;
+    /// None until it answers.
+    fn gluon(self: &Rc<Self>, acct: &Rc<AccountState>) -> Option<bool> {
+        let ls = self.labels(acct.uid());
+        if let Some(answer) = ls.gluon.get() {
+            return answer;
+        }
+        ls.gluon.set(Some(None));
+        let (this, acct) = (self.clone(), acct.clone());
+        glib::spawn_future_local(async move {
+            let Some(store) = acct.store() else { return };
+            let answer = salutations_core::proton::gluon_server(&this.engine.registry, &store, &acct.account).await;
+            log(&format!("{}: Gluon's greeting: {answer:?}", acct.uid()));
+            this.labels(acct.uid()).gluon.set(Some(answer));
+            if answer.is_some() {
+                this.send_tree(&acct).await;
+            }
+        });
+        None
+    }
+
     fn apply_layout(self: &Rc<Self>, acct: &Rc<AccountState>, layout: Layout) -> bool {
         let ls = self.labels(acct.uid());
-        if *ls.layout.borrow() == layout {
+        if !ls.released.replace(false) && *ls.layout.borrow() == layout {
             return false;
         }
         log(&format!("{}: {} label folders as {}", acct.uid(), layout.folders.len(), layout.model.key()));
@@ -85,7 +128,10 @@ impl Daemon {
             .filter(|f| layout.catalogued(f) && !ls.open.borrow().contains_key(&f.full_name))
             .map(|f| f.full_name.clone())
             .collect();
-        if !missing.is_empty() {
+        if missing.is_empty() {
+            // Copies in folders that went are gone from the catalog.
+            self.emit("labels_loaded", acct.uid().to_string().to_variant());
+        } else {
             ls.ready.set(false);
             let (this, acct, generation) = (self.clone(), acct.clone(), ls.generation.get());
             glib::spawn_future_local(async move {
@@ -100,6 +146,8 @@ impl Daemon {
                 this.emit("labels_loaded", acct.uid().to_string().to_variant());
                 // A folder tree may come before the first sync.
                 if acct.state() == engine::SyncState::Idle && acct.store().is_some_and(|s| s.connection_status() == camel::ServiceConnectionStatus::Connected) {
+                    let ls = this.labels(acct.uid());
+                    ls.pass_again.set(ls.passing.get());
                     this.label_pass(&acct);
                 }
             });
@@ -229,6 +277,10 @@ impl Daemon {
                 ls.refreshed.borrow_mut().insert(name);
             }
             ls.passing.set(false);
+            if ls.pass_again.replace(false) {
+                this.label_pass(&acct);
+                return;
+            }
             if ls.generation.get() != generation {
                 return;
             }
@@ -495,7 +547,8 @@ impl Daemon {
                 f.disconnect(h);
             }
         }
-        // The next tree opens them again under their new names.
-        *ls.layout.borrow_mut() = Layout::default();
+        // The next tree opens them again, under their new names if they
+        // have them; their copies leave the catalog.
+        ls.released.set(true);
     }
 }

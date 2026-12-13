@@ -21,6 +21,7 @@ pub mod mailto;
 pub mod offline;
 pub mod origins;
 pub mod outbox;
+pub mod proton;
 pub mod push;
 pub mod remote;
 pub mod send;
