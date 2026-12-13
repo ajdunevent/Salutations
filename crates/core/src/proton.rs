@@ -1,7 +1,7 @@
 //! Whether Proton receives an address's mail: one of its own domains, or a
 //! custom domain whose MX records point at it, which every bridge in front
-//! of it shares. Until that is known, whether the server greets as Gluon,
-//! the IMAP library Proton Mail Bridge is built on.
+//! of it shares; or whether the server greets as Gluon, the IMAP library
+//! Proton Mail Bridge is built on.
 
 use gio::prelude::*;
 use std::cell::RefCell;
@@ -82,6 +82,13 @@ pub async fn look_up(address: &str) -> Option<bool> {
     Some(proton)
 }
 
+/// Proton if the domain or the server's greeting says so. A domain whose
+/// MX records point elsewhere can still be Proton's behind an inbound
+/// filter, so only the greeting says no; with neither known, None.
+pub fn either(domain: Option<bool>, greeting: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    if domain == Some(true) { domain } else { greeting() }
+}
+
 /// Gluon's greeting is "<name> <version> - gluon session ID <n>"; the name
 /// is the application's own.
 pub fn is_gluon(greeting: &str) -> bool {
@@ -125,6 +132,16 @@ mod tests {
         assert!(proton_mx("MAILSEC.protonmail.ch"));
         assert!(!proton_mx("protonmail.ch.example.org"));
         assert!(!proton_mx("notprotonmail.ch"));
+    }
+
+    #[test]
+    fn either_says_proton() {
+        assert_eq!(either(Some(true), || Some(false)), Some(true));
+        // MX points at a filter in front of Proton.
+        assert_eq!(either(Some(false), || Some(true)), Some(true));
+        assert_eq!(either(Some(false), || Some(false)), Some(false));
+        assert_eq!(either(Some(false), || None), None);
+        assert_eq!(either(None, || None), None);
     }
 
     #[test]

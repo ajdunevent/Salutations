@@ -73,9 +73,7 @@ impl Daemon {
                     this.send_tree(&a).await;
                 }
             });
-            if known.is_none() {
-                proton_mail = self.gluon(acct);
-            }
+            proton_mail = salutations_core::proton::either(known, || self.gluon(acct));
         }
         let model = labels::detect(acct.account.is_gmail(), fastmail_labels, proton_mail, Some(nodes));
         let special = acct.special().unwrap_or_default();

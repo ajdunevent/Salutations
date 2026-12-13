@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.2" date="2026-12-13">
+      <description>
+        <p>Proton Mail Bridge is recognized again on a custom domain whose mail passes through a filter before reaching Proton: Bridge's greeting counts even when the domain's mail records point elsewhere.</p>
+      </description>
+    </release>
     <release version="0.8.1" date="2026-12-13">
       <description>
         <p>Deleting, renaming, or moving a label no longer leaves it on messages and in the label bar. An account whose labels finish opening after its first check no longer says labels are still being read until the next one.</p>
