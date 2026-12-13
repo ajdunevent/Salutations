@@ -1,6 +1,6 @@
-//! Preferences → an account → Folders: each folder's page with its name,
-//! offline use, notifications, visibility, and role, walked one level per
-//! page.
+//! Preferences → an account → Folders, and Labels on label accounts: each
+//! folder's or label's page with its name, offline use, notifications,
+//! visibility, and role, walked one level per page.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -11,6 +11,36 @@ use salutations_core::{Role, Settings, SpecialFolders};
 
 use crate::mail::camel;
 
+/// Which pages: the account's folders, or its labels.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Folders,
+    Labels,
+}
+
+impl Kind {
+    fn noun(self) -> &'static str {
+        match self {
+            Kind::Folders => "folder",
+            Kind::Labels => "label",
+        }
+    }
+}
+
+/// What can be done with a folder; rows for the rest are left out.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Caps {
+    pub rename: bool,
+    pub moves: bool,
+    pub delete: bool,
+    /// New subfolders or nested labels can be made in it.
+    pub children: bool,
+    /// It holds messages, so offline use and notifications apply.
+    pub messages: bool,
+    /// It can be used as a special folder.
+    pub role: bool,
+}
+
 /// A folder as the Folders pages show it.
 #[derive(Clone, Debug)]
 pub struct FolderItem {
@@ -19,12 +49,13 @@ pub struct FolderItem {
     pub icon: String,
     /// Hidden by itself; its subfolders are hidden with it.
     pub hidden: bool,
+    pub caps: Caps,
     pub children: Vec<FolderItem>,
 }
 
 /// What a Folders page asks the window to do.
 pub enum FolderOp {
-    New { account: String, parent: Option<String> },
+    New { account: String, parent: Option<String>, label: bool },
     Rename { account: String, path: String, name: String },
     Move { account: String, path: String },
     Delete { account: String, path: String },
@@ -34,15 +65,22 @@ pub enum FolderOp {
     SetHidden { account: String, path: String, hidden: bool },
 }
 
-type Tree = Rc<dyn Fn(&str) -> Vec<FolderItem>>;
+type Tree = Rc<dyn Fn(&str, Kind) -> Vec<FolderItem>>;
 type StoreOf = Rc<dyn Fn(&str) -> Option<camel::Store>>;
 type OpenPage = (String, glib::WeakRef<adw::NavigationPage>, Rc<dyn Fn()>);
 
 /// What the Folders pages need from the window.
 #[derive(Clone)]
 pub struct FolderHooks {
-    /// The account's folder tree.
+    /// The account's folder tree, or its labels.
     pub tree: Tree,
+    /// Whether the account has labels.
+    pub labels: Rc<dyn Fn(&str) -> bool>,
+    /// Whether the account is Fastmail's, which the user says is organized
+    /// by folders or labels.
+    pub fastmail: Rc<dyn Fn(&str) -> bool>,
+    /// The account's way of organizing changed in the settings.
+    pub organize: Rc<dyn Fn(&str)>,
     pub special: Rc<dyn Fn(&str) -> SpecialFolders>,
     /// The account's store, once it has been opened.
     pub store: StoreOf,
@@ -81,12 +119,16 @@ fn hidden_above<'a>(items: &'a [FolderItem], path: &str) -> Option<&'a FolderIte
     (1..parts.len()).filter_map(|i| find(items, &parts[..i].join("/"))).find(|i| i.hidden)
 }
 
-fn folder_row(item: &FolderItem, hidden: bool) -> adw::ActionRow {
+fn folder_row(item: &FolderItem, hidden: bool, kind: Kind) -> adw::ActionRow {
     let row = adw::ActionRow::builder().title(glib::markup_escape_text(&item.title)).activatable(true).build();
     row.add_prefix(&gtk::Image::from_icon_name(&item.icon));
     if !item.children.is_empty() {
         let n = item.children.len();
-        row.set_subtitle(&if n == 1 { "1 subfolder".to_string() } else { format!("{n} subfolders") });
+        let (one, many) = match kind {
+            Kind::Folders => ("subfolder", "subfolders"),
+            Kind::Labels => ("nested label", "nested labels"),
+        };
+        row.set_subtitle(&if n == 1 { format!("1 {one}") } else { format!("{n} {many}") });
     }
     if hidden {
         let icon = gtk::Image::from_icon_name("view-conceal-symbolic");
@@ -98,51 +140,76 @@ fn folder_row(item: &FolderItem, hidden: bool) -> adw::ActionRow {
     row
 }
 
-/// The rows of `items`, each opening its folder's page, then New folder.
-/// `hidden` says the parent is hidden, hiding these too.
+/// The rows of `items`, each opening its page, then New folder or New
+/// label when `parent` (None: the top) can hold one. `hidden` says the
+/// parent is hidden, hiding these too.
+#[allow(clippy::too_many_arguments)]
 fn folder_list(
     dialog: &adw::PreferencesDialog,
     account: &str,
     hooks: &FolderHooks,
+    kind: Kind,
     items: &[FolderItem],
     parent: Option<&str>,
-    title: &str,
+    can_add: bool,
     hidden: bool,
-) -> adw::PreferencesGroup {
+) -> Option<adw::PreferencesGroup> {
+    if items.is_empty() && !can_add {
+        return None;
+    }
+    let title = match (parent, kind) {
+        (None, _) => "",
+        (Some(_), Kind::Folders) => "Subfolders",
+        (Some(_), Kind::Labels) => "Nested labels",
+    };
     let group = adw::PreferencesGroup::builder().title(title).build();
     for item in items {
-        let row = folder_row(item, hidden || item.hidden);
+        let row = folder_row(item, hidden || item.hidden, kind);
         let (dialog, account, hooks, path) = (dialog.downgrade(), account.to_string(), hooks.clone(), item.full_name.clone());
         row.connect_activated(move |_| {
             if let Some(dialog) = dialog.upgrade() {
-                dialog.push_subpage(&folder_page(&dialog, &account, &path, &hooks));
+                dialog.push_subpage(&folder_page(&dialog, &account, kind, &path, &hooks));
             }
         });
         group.add(&row);
     }
-    let new = adw::ButtonRow::builder()
-        .title(if parent.is_some() { "_New subfolder…" } else { "_New folder…" })
-        .use_underline(true)
-        .start_icon_name("folder-new-symbolic")
-        .build();
-    let (act, account, parent) = (hooks.act.clone(), account.to_string(), parent.map(str::to_string));
-    new.connect_activated(move |_| act(FolderOp::New { account: account.clone(), parent: parent.clone() }));
-    group.add(&new);
-    group
+    if can_add {
+        let title = match (parent, kind) {
+            (None, Kind::Folders) => "_New folder…",
+            (Some(_), Kind::Folders) => "_New subfolder…",
+            (_, Kind::Labels) => "_New label…",
+        };
+        let icon = match kind {
+            Kind::Folders => "folder-new-symbolic",
+            Kind::Labels => "salutations-label-add-symbolic",
+        };
+        let new = adw::ButtonRow::builder().title(title).use_underline(true).start_icon_name(icon).build();
+        let (act, account, parent) = (hooks.act.clone(), account.to_string(), parent.map(str::to_string));
+        let label = kind == Kind::Labels;
+        new.connect_activated(move |_| act(FolderOp::New { account: account.clone(), parent: parent.clone(), label }));
+        group.add(&new);
+    }
+    Some(group)
 }
 
-/// The account's top-level folders.
-pub fn root_page(dialog: &adw::PreferencesDialog, account: &str, hooks: &FolderHooks) -> adw::NavigationPage {
+/// The account's top-level folders, or its labels.
+pub fn root_page(dialog: &adw::PreferencesDialog, account: &str, kind: Kind, hooks: &FolderHooks) -> adw::NavigationPage {
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::new());
-    let page = adw::NavigationPage::builder().title("Folders").child(&view).build();
+    let title = match kind {
+        Kind::Folders => "Folders",
+        Kind::Labels => "Labels",
+    };
+    let page = adw::NavigationPage::builder().title(title).child(&view).build();
     let fill = {
         let (dialog, account, hooks, view) = (dialog.downgrade(), account.to_string(), hooks.clone(), view.downgrade());
         Rc::new(move || {
             let (Some(dialog), Some(view)) = (dialog.upgrade(), view.upgrade()) else { return };
             let content = adw::PreferencesPage::new();
-            let tree = (hooks.tree)(&account);
-            content.add(&folder_list(&dialog, &account, &hooks, &tree, None, "", false));
+            let tree = (hooks.tree)(&account, kind);
+            if let Some(g) = folder_list(&dialog, &account, &hooks, kind, &tree, None, true, false) {
+                content.add(&g);
+            }
             view.set_content(Some(&content));
         })
     };
@@ -153,18 +220,18 @@ pub fn root_page(dialog: &adw::PreferencesDialog, account: &str, hooks: &FolderH
 
 const ROLES: [Option<Role>; 6] = [None, Some(Role::Sent), Some(Role::Drafts), Some(Role::Archive), Some(Role::Junk), Some(Role::Trash)];
 
-/// One folder's page: name, offline use, notifications, role, its
-/// subfolders, and Move and Delete.
-pub fn folder_page(dialog: &adw::PreferencesDialog, account: &str, path: &str, hooks: &FolderHooks) -> adw::NavigationPage {
+/// One folder's or label's page: name, offline use, notifications, role,
+/// its subfolders, and Move and Delete, as far as each applies.
+pub fn folder_page(dialog: &adw::PreferencesDialog, account: &str, kind: Kind, path: &str, hooks: &FolderHooks) -> adw::NavigationPage {
     let view = adw::ToolbarView::new();
     view.add_top_bar(&adw::HeaderBar::new());
-    let page = adw::NavigationPage::builder().title("Folder").child(&view).build();
+    let page = adw::NavigationPage::builder().title(if kind == Kind::Labels { "Label" } else { "Folder" }).child(&view).build();
     let fill = {
         let (dialog, account, hooks, view, page_weak, path) =
             (dialog.downgrade(), account.to_string(), hooks.clone(), view.downgrade(), page.downgrade(), path.to_string());
         Rc::new(move || {
             let (Some(dialog), Some(view), Some(page)) = (dialog.upgrade(), view.upgrade(), page_weak.upgrade()) else { return };
-            let tree = (hooks.tree)(&account);
+            let tree = (hooks.tree)(&account, kind);
             let Some(item) = find(&tree, &path).cloned() else {
                 // Renamed, moved, or deleted: its parent's page shows where.
                 if page.is_mapped() {
@@ -174,7 +241,7 @@ pub fn folder_page(dialog: &adw::PreferencesDialog, account: &str, path: &str, h
             };
             page.set_title(&item.title);
             let above = hidden_above(&tree, &path).map(|i| i.title.clone());
-            view.set_content(Some(&folder_content(&dialog, &account, &item, above.as_deref(), &hooks)));
+            view.set_content(Some(&folder_content(&dialog, &account, kind, &item, above.as_deref(), &hooks)));
         })
     };
     fill();
@@ -183,15 +250,15 @@ pub fn folder_page(dialog: &adw::PreferencesDialog, account: &str, path: &str, h
 }
 
 /// `hidden_by` names the hidden parent hiding the folder, if any.
-fn folder_content(dialog: &adw::PreferencesDialog, account: &str, item: &FolderItem, hidden_by: Option<&str>, hooks: &FolderHooks) -> adw::PreferencesPage {
+fn folder_content(dialog: &adw::PreferencesDialog, account: &str, kind: Kind, item: &FolderItem, hidden_by: Option<&str>, hooks: &FolderHooks) -> adw::PreferencesPage {
     let path = item.full_name.clone();
     let inbox = path.eq_ignore_ascii_case("INBOX");
     let special = (hooks.special)(account);
     let role = special.role_of(&path);
-    let changeable = !inbox && role.is_none();
+    let caps = item.caps;
     let content = adw::PreferencesPage::new();
     let group = adw::PreferencesGroup::new();
-    if changeable {
+    if caps.rename {
         let name = adw::EntryRow::builder().title("Name").text(&item.title).show_apply_button(true).build();
         let (act, account, p) = (hooks.act.clone(), account.to_string(), path.clone());
         name.connect_apply(move |row| {
@@ -208,10 +275,10 @@ fn folder_content(dialog: &adw::PreferencesDialog, account: &str, item: &FolderI
             .subtitle(glib::markup_escape_text(&item.title))
             .build();
         name.add_css_class("property");
-        name.set_tooltip_text(Some(if inbox { "Inbox can't be renamed" } else { "Special folders can't be renamed" }));
+        name.set_tooltip_text(Some(if inbox { "Inbox can't be renamed" } else { "This folder can't be renamed" }));
         group.add(&name);
     }
-    if (hooks.specific)(account) {
+    if caps.messages && (hooks.specific)(account) {
         let offline = adw::SwitchRow::builder().title("Download for offline use").sensitive(false).build();
         if inbox {
             offline.set_subtitle("Required");
@@ -231,27 +298,29 @@ fn folder_content(dialog: &adw::PreferencesDialog, account: &str, item: &FolderI
         }
     }
     let hidden = item.hidden || hidden_by.is_some();
-    let notify = adw::SwitchRow::builder()
-        .title("Notify about new mail")
-        .active(Settings::get().notify_folders_for(account).iter().any(|f| f.eq_ignore_ascii_case(&path)))
-        .build();
-    if hidden && notify.is_active() {
-        notify.set_subtitle("Not while hidden");
+    if caps.messages {
+        let notify = adw::SwitchRow::builder()
+            .title("Notify about new mail")
+            .active(Settings::get().notify_folders_for(account).iter().any(|f| f.eq_ignore_ascii_case(&path)))
+            .build();
+        if hidden && notify.is_active() {
+            notify.set_subtitle("Not while hidden");
+        }
+        let (a, p) = (account.to_string(), path.clone());
+        notify.connect_active_notify(move |row| {
+            let mut st = Settings::get();
+            let mut list = st.notify_folders_for(&a);
+            list.retain(|f| !f.eq_ignore_ascii_case(&p));
+            if row.is_active() {
+                list.push(p.clone());
+            }
+            st.notify_folders.insert(a.clone(), list);
+            if let Err(e) = st.save() {
+                glib::g_warning!("salutations", "Could not save settings: {}", e);
+            }
+        });
+        group.add(&notify);
     }
-    let (a, p) = (account.to_string(), path.clone());
-    notify.connect_active_notify(move |row| {
-        let mut st = Settings::get();
-        let mut list = st.notify_folders_for(&a);
-        list.retain(|f| !f.eq_ignore_ascii_case(&p));
-        if row.is_active() {
-            list.push(p.clone());
-        }
-        st.notify_folders.insert(a.clone(), list);
-        if let Err(e) = st.save() {
-            glib::g_warning!("salutations", "Could not save settings: {}", e);
-        }
-    });
-    group.add(&notify);
     if !inbox {
         let hide = adw::SwitchRow::builder().title("Hide from sidebar").active(hidden).build();
         match hidden_by {
@@ -265,7 +334,7 @@ fn folder_content(dialog: &adw::PreferencesDialog, account: &str, item: &FolderI
         hide.connect_active_notify(move |row| act(FolderOp::SetHidden { account: a.clone(), path: p.clone(), hidden: row.is_active() }));
         group.add(&hide);
     }
-    if !inbox {
+    if caps.role && !inbox {
         // First "Automatic (…)": what detection gives the folder; before
         // the first check there is nothing to name.
         let automatic = if special.detected.iter().all(Option::is_none) {
@@ -295,50 +364,90 @@ fn folder_content(dialog: &adw::PreferencesDialog, account: &str, item: &FolderI
         group.add(&use_as);
     }
     content.add(&group);
-    content.add(&folder_list(dialog, account, hooks, &item.children, Some(&path), "Subfolders", hidden));
-    if changeable {
+    if let Some(g) = folder_list(dialog, account, hooks, kind, &item.children, Some(&path), caps.children, hidden) {
+        content.add(&g);
+    }
+    if caps.moves || caps.delete {
         let manage = adw::PreferencesGroup::new();
-        let move_row = adw::ButtonRow::builder().title("_Move…").use_underline(true).build();
-        let (act, a, p) = (hooks.act.clone(), account.to_string(), path.clone());
-        move_row.connect_activated(move |_| act(FolderOp::Move { account: a.clone(), path: p.clone() }));
-        manage.add(&move_row);
-        let delete = adw::ButtonRow::builder().title("_Delete folder…").use_underline(true).build();
-        delete.add_css_class("destructive-action");
-        let (act, a, p) = (hooks.act.clone(), account.to_string(), path.clone());
-        delete.connect_activated(move |_| act(FolderOp::Delete { account: a.clone(), path: p.clone() }));
-        manage.add(&delete);
+        if caps.moves {
+            let move_row = adw::ButtonRow::builder().title("_Move…").use_underline(true).build();
+            let (act, a, p) = (hooks.act.clone(), account.to_string(), path.clone());
+            move_row.connect_activated(move |_| act(FolderOp::Move { account: a.clone(), path: p.clone() }));
+            manage.add(&move_row);
+        }
+        if caps.delete {
+            let delete = adw::ButtonRow::builder().title(format!("_Delete {}…", kind.noun())).use_underline(true).build();
+            delete.add_css_class("destructive-action");
+            let (act, a, p) = (hooks.act.clone(), account.to_string(), path.clone());
+            delete.connect_activated(move |_| act(FolderOp::Delete { account: a.clone(), path: p.clone() }));
+            manage.add(&delete);
+        }
         content.add(&manage);
     }
     content
 }
 
-/// The Folders row on an account's settings, opening the Folders page.
+/// The Folders row on an account's settings, and Labels on a label
+/// account, each opening its page; on Fastmail, first how it organizes
+/// messages, as set in Fastmail's own settings.
 pub fn folders_group(dialog: &adw::PreferencesDialog, account: &str, hooks: &FolderHooks) -> adw::PreferencesGroup {
     let group = adw::PreferencesGroup::new();
-    let row = adw::ActionRow::builder()
-        .title("Folders")
-        .subtitle("Names, offline use, notifications, hiding, and special folders")
-        .activatable(true)
-        .build();
-    row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
-    let (dialog, account, hooks) = (dialog.downgrade(), account.to_string(), hooks.clone());
-    row.connect_activated(move |_| {
-        if let Some(dialog) = dialog.upgrade() {
-            dialog.push_subpage(&root_page(&dialog, &account, &hooks));
-        }
+    let fastmail = (hooks.fastmail)(account);
+    let organize = fastmail.then(|| {
+        let row = adw::ComboRow::builder()
+            .title("Organize messages by")
+            .subtitle("As set in Fastmail's settings")
+            .model(&gtk::StringList::new(&["Folders", "Labels"]))
+            .selected(Settings::get().organizes_by_labels(account) as u32)
+            .build();
+        group.add(&row);
+        row
     });
-    group.add(&row);
+    for (kind, title, subtitle) in [
+        (Kind::Folders, "Folders", "Names, offline use, notifications, hiding, and special folders"),
+        (Kind::Labels, "Labels", "Names, offline use, notifications, and hiding"),
+    ] {
+        let row = adw::ActionRow::builder().title(title).subtitle(subtitle).activatable(true).build();
+        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        let (d, a, h) = (dialog.downgrade(), account.to_string(), hooks.clone());
+        row.connect_activated(move |_| {
+            if let Some(dialog) = d.upgrade() {
+                dialog.push_subpage(&root_page(&dialog, &a, kind, &h));
+            }
+        });
+        if kind == Kind::Labels {
+            row.set_visible((hooks.labels)(account));
+            if let Some(organize) = &organize {
+                let (row, a, h) = (row.clone(), account.to_string(), hooks.clone());
+                organize.connect_selected_notify(move |combo| {
+                    let labels = combo.selected() == 1;
+                    let mut s = Settings::get();
+                    s.set_organized_by_labels(&a, labels);
+                    if let Err(e) = s.save() {
+                        glib::g_warning!("salutations", "Cannot save settings: {}", e);
+                    }
+                    row.set_visible(labels);
+                    (h.organize)(&a);
+                });
+            }
+        }
+        group.add(&row);
+    }
     group
 }
 
-/// Opens the Folders page and the pages down to `path`'s.
+/// Opens the Folders or Labels page, whichever holds `path`, and the pages
+/// down to its.
 pub fn open_at(dialog: &adw::PreferencesDialog, account: &str, path: &str, hooks: &FolderHooks) {
-    dialog.push_subpage(&root_page(dialog, account, hooks));
+    let labels = (hooks.labels)(account) && find(&(hooks.tree)(account, Kind::Labels), path).is_some();
+    let kind = if labels { Kind::Labels } else { Kind::Folders };
+    dialog.push_subpage(&root_page(dialog, account, kind, hooks));
+    let tree = (hooks.tree)(account, kind);
     let parts: Vec<&str> = path.split('/').collect();
     for i in 1..=parts.len() {
         let p = parts[..i].join("/");
-        if find(&(hooks.tree)(account), &p).is_some() {
-            dialog.push_subpage(&folder_page(dialog, account, &p, hooks));
+        if find(&tree, &p).is_some() {
+            dialog.push_subpage(&folder_page(dialog, account, kind, &p, hooks));
         }
     }
 }

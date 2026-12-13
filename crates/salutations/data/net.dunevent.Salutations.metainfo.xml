@@ -70,6 +70,19 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.0" date="2026-12-12">
+      <description>
+        <p>Gmail and Proton Mail Bridge accounts show labels as labels. Messages show theirs as pills, which remove the label when clicked, and labels are added from a picker with the Label button or the "l" key, where new labels can be made too. Clicking a label in the sidebar shows every message with it, and the label bar narrows any list to messages with all of the chosen labels. Labels are listed last in the sidebar.</p>
+        <p>Archive, Move, Junk, and Trash do what the provider's own app does: in Gmail, Archive takes a message out of the Inbox and keeps its other labels; in Proton, actions move the message itself, wherever it is shown. Labels are never offered as places to move messages to. Reading or starring one copy of a message marks its other copies too. Rules can add labels.</p>
+        <p>Gmail is recognized by its server and Proton Mail by its address or Bridge's folders, wherever Bridge runs. New Proton folders go inside Folders, as Bridge requires.</p>
+        <p>Fastmail accounts can use labels too: set "Organize messages by" in the account's settings to match Fastmail's own setting. With labels, All Mail takes Archive's place in the sidebar, a message whose last label is removed stays in All Mail, and Trash leaves no labelled copies behind. Fastmail's Scheduled folder is hidden at first and is read only.</p>
+        <p>Gmail's Important is a label like the others, listed after yours. Label accounts leave Starred out of the sidebar, since the Starred filter shows the same messages. A search of This folder or This account can be narrowed by labels too.</p>
+        <p>Sidebar rows you collapse stay collapsed after restarting. A folder's menu and its page in Preferences offer only what can be done with it, and label accounts have a Labels page beside Folders.</p>
+        <p>Compact headers show the attachment count beside the paperclip. In rich text, the highlight button no longer shows the page's background as a highlight, and highlighted text gets black or white so it reads on the highlight in both light and dark styles.</p>
+        <p>The filter menu's choices combine: unread, starred, and with attachments can be on at once, together with labels.</p>
+        <p>All Mail and Starred folders get icons of their own. Several icons are redrawn, and the importance mark is no longer red.</p>
+      </description>
+    </release>
     <release version="0.7.4" date="2026-12-11">
       <description>
         <p>The composer stays quick with Markdown on in long messages, such as a reply quoting a long thread.</p>

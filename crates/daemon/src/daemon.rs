@@ -86,6 +86,7 @@ pub struct Daemon {
     settings_monitor: RefCell<Vec<gio::FileMonitor>>,
     quitting: Cell<bool>,
     pub(crate) status: crate::status::Status,
+    pub(crate) label_states: RefCell<HashMap<String, Rc<crate::labels::LabelState>>>,
 }
 
 impl Daemon {
@@ -107,6 +108,7 @@ impl Daemon {
             settings_monitor: RefCell::new(Vec::new()),
             quitting: Cell::new(false),
             status: Default::default(),
+            label_states: RefCell::new(HashMap::new()),
         });
         let weak = Rc::downgrade(&this);
         this.engine.connect(move |event| {
@@ -187,6 +189,8 @@ impl Daemon {
             }
             engine::Event::Folders { account, nodes, rebuild } => {
                 if let Some(a) = self.engine.account(account) {
+                    self.hide_scheduled(&a, nodes);
+                    self.update_labels(&a, nodes);
                     // The tree may come with new special folders.
                     self.emit("account", self.account_info(&a).to_variant());
                 }
@@ -203,6 +207,7 @@ impl Daemon {
                 if let Some(a) = self.engine.account(uid) {
                     self.retry_waiting(&a);
                     self.refresh_watched(&a);
+                    self.label_pass(&a);
                 }
                 self.update_badge();
                 self.synced_now();
@@ -213,6 +218,7 @@ impl Daemon {
     }
 
     pub(crate) fn account_info(&self, a: &AccountState) -> AccountInfo {
+        let (label_model, label_folders, labels_ready) = self.label_info(a.uid());
         AccountInfo {
             uid: a.uid().to_string(),
             state: match a.state() {
@@ -228,6 +234,9 @@ impl Daemon {
             connected: a.connected(),
             special: Special::from_folders(a.special().as_ref()),
             inbox: a.inbox().is_some(),
+            label_model,
+            label_folders,
+            labels_ready,
         }
     }
 
@@ -386,7 +395,7 @@ impl Daemon {
     }
 
     /// Subscribes to `path` or unsubscribes, on a worker thread.
-    async fn set_subscribed(store: &camel::Store, path: &str, on: bool) -> Result<(), glib::Error> {
+    pub(crate) async fn set_subscribed(store: &camel::Store, path: &str, on: bool) -> Result<(), glib::Error> {
         let job = Handoff(store.clone());
         let name = path.to_string();
         gio::spawn_blocking(move || {
@@ -412,10 +421,18 @@ impl Daemon {
     }
 
     /// Deletes `path` and its subfolders: first every message goes to
-    /// Trash, then the folders, deepest first. A folder in Trash, or on an
+    /// Trash, except a label's, then the folders, deepest first. A folder in Trash, or on an
     /// account without Trash, is deleted with its messages. Nothing is
     /// deleted unless every move worked. The number of messages moved.
-    async fn delete_folder(self: &Rc<Self>, acct: &Rc<AccountState>, path: &str) -> Result<usize, glib::Error> {
+    /// `sole`: Fastmail's messages with no label left once these go, which
+    /// are kept in Archive.
+    async fn delete_folder(
+        self: &Rc<Self>,
+        acct: &Rc<AccountState>,
+        path: &str,
+        layout: &salutations_core::labels::Layout,
+        sole: Vec<(String, Vec<String>)>,
+    ) -> Result<usize, glib::Error> {
         let store = self.engine.store_for(acct)?;
         let nodes = self.engine.session.folders_future(&store, false).await?;
         let mut all = Vec::new();
@@ -434,12 +451,21 @@ impl Daemon {
         if doomed.iter().any(|(f, _)| f.eq_ignore_ascii_case("INBOX") || special.role_of(f).is_some()) {
             return Err(glib::Error::new(gio::IOErrorEnum::PermissionDenied, "Inbox and special folders can't be deleted"));
         }
+        if let Some(archive) = special.archive.clone() {
+            for (f, uids) in &sole {
+                let folder = self.folder(acct.uid(), f).await?;
+                if !self.move_now(acct, &folder, uids, &archive).await {
+                    return Err(glib::Error::new(gio::IOErrorEnum::Failed, &format!("Cannot keep the messages in {f} in Archive")));
+                }
+            }
+        }
         let trash = special.trash.clone().filter(|t| !salutations_core::within(path, t));
+        // A label's messages stay: deleting the label takes it off them.
         let mut moved = 0;
         if let Some(trash) = trash {
             let read = Settings::get().read_on_delete;
             for (f, noselect) in &doomed {
-                if *noselect {
+                if *noselect || layout.is_user_label(f) {
                     continue;
                 }
                 let folder = self.folder(acct.uid(), f).await?;
@@ -499,17 +525,35 @@ impl Daemon {
         let handler = folder.connect_changed(move |folder, changes| {
             let Some(this) = weak.get_ref().upgrade() else { return };
             let info = |u: &String| folder.message_info(u).and_then(|i| Info::from_camel(&i));
-            let c = Changes {
+            let mut c = Changes {
                 account: acc.clone(),
                 folder: nm.clone(),
                 added: changes.added.iter().filter_map(info).collect(),
                 changed: changes.changed.iter().filter_map(info).collect(),
                 removed: changes.removed.clone(),
             };
+            this.decorate(&acc, &mut c.added);
+            this.decorate(&acc, &mut c.changed);
             this.emit("changes", c.to_variant());
         });
         self.folders.borrow_mut().insert(key, (folder.clone(), handler));
         Ok(folder)
+    }
+
+    /// The account's folder tree as Camel last knew it, classified anew,
+    /// to the window.
+    async fn send_tree(self: &Rc<Self>, a: &Rc<AccountState>) {
+        if let Some(store) = a.store()
+            && let Ok(nodes) = self.engine.session.folders_future(&store, false).await
+        {
+            let special = a.special().unwrap_or_default();
+            let sorted = engine::sort_folders(&nodes, &special, a.account.is_gmail());
+            if self.update_labels(a, &sorted) {
+                self.emit("account", self.account_info(a).to_variant());
+            }
+            let nodes: Vec<Node> = ipc::flatten_nodes(&sorted);
+            self.emit("folders", (a.uid().to_string(), nodes, true).to_variant());
+        }
     }
 
     async fn call(self: &Rc<Self>, name: &str, args: glib::Variant) -> Result<glib::Variant, glib::Error> {
@@ -532,15 +576,7 @@ impl Daemon {
                     }
                     for a in this.engine.accounts() {
                         let this = this.clone();
-                        glib::spawn_future_local(async move {
-                            if let Some(store) = a.store()
-                                && let Ok(nodes) = this.engine.session.folders_future(&store, false).await
-                            {
-                                let special = a.special().unwrap_or_default();
-                                let nodes: Vec<Node> = ipc::flatten_nodes(&engine::sort_folders(&nodes, &special, a.account.is_gmail()));
-                                this.emit("folders", (a.uid().to_string(), nodes, true).to_variant());
-                            }
-                        });
+                        glib::spawn_future_local(async move { this.send_tree(&a).await });
                     }
                 });
                 Ok(accounts.to_variant())
@@ -569,6 +605,7 @@ impl Daemon {
                 }
                 let a = self.account(&uid)?;
                 match kind.as_str() {
+                    "organize" => self.send_tree(&a).await,
                     "offline" => {
                         self.engine.apply_conditions(&a);
                         self.engine.maintain(&a, true, None);
@@ -610,8 +647,9 @@ impl Daemon {
             "open_folder" => {
                 let (uid, name) = args!((String, String));
                 let f = self.folder(&uid, &name).await?;
-                let infos: Vec<Info> =
+                let mut infos: Vec<Info> =
                     f.uids().iter().filter_map(|u| f.message_info(u)).filter_map(|i| Info::from_camel(&i)).collect();
+                self.decorate(&uid, &mut infos);
                 let display = f.display_name().map(|s| s.to_string()).unwrap_or_else(|| name.clone());
                 Ok((display, infos).to_variant())
             }
@@ -637,6 +675,7 @@ impl Daemon {
                     f.set_message_flags(u, *mask, *set);
                 }
                 f.thaw();
+                self.share_flags(&uid, &f, &list);
                 Ok(unit)
             }
             "set_user_flag" => {
@@ -713,14 +752,31 @@ impl Daemon {
                 let new: Vec<String> = new.into_iter().map(|u| u.unwrap_or_default()).collect();
                 Ok(new.to_variant())
             }
+            "expunge_copies" => {
+                let (uid, name, uids) = args!((String, String, Vec<String>));
+                let a = self.account(&uid)?;
+                self.expunge_copies(&a, &name, uids).await?;
+                Ok(unit)
+            }
             "create_folder" => {
                 let (uid, parent, folder) = args!((String, String, String));
                 let a = self.account(&uid)?;
                 let store = self.engine.store_for(&a)?;
                 let job = Handoff(store.clone());
                 let path = if parent.is_empty() { folder.clone() } else { format!("{parent}/{folder}") };
+                // Camel creates a folder meant for a placeholder at the top.
+                let inside_placeholder = !parent.is_empty() && {
+                    let nodes = self.engine.session.folders_future(&store, false).await.unwrap_or_default();
+                    fn find<'a>(nodes: &'a [camel::FolderNode], name: &str) -> Option<&'a camel::FolderNode> {
+                        nodes.iter().find_map(|n| if n.full_name == name { Some(n) } else { find(&n.children, name) })
+                    }
+                    find(&nodes, &parent).is_some_and(|n| n.flags.contains(camel::FolderInfoFlags::NOSELECT))
+                };
                 gio::spawn_blocking(move || {
                     let Handoff(s) = job;
+                    if inside_placeholder {
+                        return crate::placeholder::create_inside(&s, &parent, &folder);
+                    }
                     let parent = (!parent.is_empty()).then_some(parent);
                     s.create_folder_sync(parent.as_deref(), &folder, None::<&gio::Cancellable>).map(|_| ())
                 })
@@ -737,6 +793,7 @@ impl Daemon {
                 let a = self.account(&uid)?;
                 let store = self.engine.store_for(&a)?;
                 self.let_go(&a, &old, false);
+                self.release_label_folders(&uid, &old);
                 // Dovecot leaves subscriptions under the old names, and
                 // IMAPX can only unsubscribe from a folder that exists.
                 let subscribed = self.subscribed_within(&store, &old).await;
@@ -799,7 +856,14 @@ impl Daemon {
             "delete_folder" => {
                 let (uid, path) = args!((String, String));
                 let a = self.account(&uid)?;
-                let moved = self.delete_folder(&a, &path).await;
+                // Releasing the label folders forgets the layout.
+                let layout = self.labels(&uid).layout.borrow().clone();
+                if layout.model == salutations_core::labels::LabelModel::Fastmail && !self.labels(&uid).ready.get() {
+                    return Err(glib::Error::new(gio::IOErrorEnum::Busy, salutations_core::labels::Refusal::Reading.reason()));
+                }
+                let sole = self.sole_copies(&uid, &path);
+                self.release_label_folders(&uid, &path);
+                let moved = self.delete_folder(&a, &path, &layout, sole).await;
                 self.engine.refresh_folders(&a).await;
                 self.update_watches(&a);
                 Ok((moved? as u32).to_variant())
@@ -836,6 +900,10 @@ impl Daemon {
                 let a = self.account(&uid)?;
                 let matched = self.apply_rule_now(&a, rule).await?;
                 Ok((matched as u32).to_variant())
+            }
+            "label_copies" => {
+                let (uid, hashes) = args!((String, Vec<u64>));
+                Ok(self.label_copies(&uid, &hashes).to_variant())
             }
             "outbox" => {
                 let uid = args!(String);

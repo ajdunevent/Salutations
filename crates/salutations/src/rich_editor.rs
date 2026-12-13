@@ -448,6 +448,15 @@ fn same_color(a: &str, b: &str) -> bool {
     parse_color(a).is_some_and(|x| parse_color(b) == Some(x))
 }
 
+/// Relative luminance, 0 to 1.
+fn luminance(r: u8, g: u8, b: u8) -> f64 {
+    let lin = |c: u8| {
+        let c = c as f64 / 255.0;
+        if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+}
+
 fn hex(css: &str) -> Option<String> {
     parse_color(css).map(|(r, g, b)| format!("#{r:02x}{g:02x}{b:02x}"))
 }
@@ -687,9 +696,12 @@ impl FormatBar {
                     None => "<span weight=\"bold\" underline=\"single\">A</span>".to_string(),
                 });
                 color_mark(&s.color);
-                let highlight = hex(&s.highlight);
-                highlight_label.set_markup(&match &highlight {
-                    Some(h) => format!("<span background=\"{h}\" foreground=\"#000000\"> a </span>"),
+                let highlight = parse_color(&s.highlight);
+                highlight_label.set_markup(&match highlight {
+                    Some((r, g, b)) => {
+                        let text = if luminance(r, g, b) > 0.4 { "#000000" } else { "#ffffff" };
+                        format!("<span background=\"#{r:02x}{g:02x}{b:02x}\" foreground=\"{text}\"> a </span>")
+                    }
                     None => "<span background=\"#80808040\"> a </span>".to_string(),
                 });
                 highlight_mark(&s.highlight);

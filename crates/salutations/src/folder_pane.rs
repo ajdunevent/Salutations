@@ -78,6 +78,7 @@ impl FolderPane {
             let shown = gtk::FilterListModel::new(Some(obj.children().clone()), Some(filter));
             (obj.is_account() || shown.n_items() > 0).then(|| shown.upcast())
         });
+        remember_expansion(&tree);
         let selection = gtk::SingleSelection::builder()
             .model(&tree)
             .autoselect(false)
@@ -125,9 +126,25 @@ impl FolderPane {
             item.set_child(Some(&expander));
         });
         let on_sync = Rc::new(on_sync);
+        // Each bound row's handler saving its folding, by list item.
+        let watching: Rc<RefCell<Vec<Watched>>> = Rc::default();
+        let w = watching.clone();
+        factory.connect_unbind(move |_, item| {
+            let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
+            let mut list = w.borrow_mut();
+            let (gone, kept): (Vec<_>, Vec<_>) = list.drain(..).partition(|(i, ..)| i.upgrade().is_none_or(|i| &i == item));
+            *list = kept;
+            drop(list);
+            for (_, row, h) in gone {
+                row.disconnect(h);
+            }
+        });
         factory.connect_bind(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
             let Some(row) = item.item().and_downcast::<gtk::TreeListRow>() else { return };
+            if let Some(h) = save_expansion(&row) {
+                watching.borrow_mut().push((item.downgrade(), row.clone(), h));
+            }
             let Some(obj) = row.item().and_downcast::<FolderObject>() else { return };
             let expander = item.child().and_downcast::<gtk::TreeExpander>().expect("expander");
             expander.set_list_row(Some(&row));
@@ -226,6 +243,9 @@ fn dragged(target: &gtk::DropTarget) -> Option<Dropped> {
 /// account (not itself or one of its own) or to the account's top level,
 /// where it is not already.
 fn accepts(obj: &FolderObject, d: &Dropped) -> bool {
+    if obj.full_name() == crate::folder_object::ALL_MAIL_ROW {
+        return false;
+    }
     match d {
         Dropped::Messages(m) => {
             !obj.is_account()
@@ -269,6 +289,70 @@ fn folder_drag(item: &gtk::ListItem, movable: Rc<dyn Fn(&FolderObject) -> bool>)
         gtk::DragIcon::for_drag(d).set_child(Some(&text));
     });
     drag
+}
+
+/// The settings key of a sidebar row, None for rows that never fold.
+fn collapse_key(obj: &FolderObject) -> Option<(String, String)> {
+    if obj.unified() {
+        None
+    } else if obj.is_account() {
+        Some((obj.account_uid(), salutations_core::settings::COLLAPSED_ACCOUNT.to_string()))
+    } else {
+        Some((obj.account_uid(), obj.full_name()))
+    }
+}
+
+/// Rows start expanded; those the user collapsed stay collapsed, here and
+/// after restarts and rebuilt trees. Rows come and go with the model, so
+/// the collapsing waits for the model to settle.
+fn remember_expansion(tree: &gtk::TreeListModel) {
+    tree.connect_items_changed(move |tree, pos, _, added| {
+        let st = salutations_core::Settings::get();
+        let fold: Vec<FolderObject> = (pos..pos + added)
+            .filter_map(|i| tree.item(i).and_downcast::<gtk::TreeListRow>())
+            .filter(|row| row.is_expanded())
+            .filter_map(|row| row.item().and_downcast::<FolderObject>())
+            .filter(|o| collapse_key(o).is_some_and(|(a, p)| st.is_collapsed(&a, &p)))
+            .collect();
+        if fold.is_empty() {
+            return;
+        }
+        let tree = tree.downgrade();
+        glib::idle_add_local_once(move || {
+            let Some(tree) = tree.upgrade() else { return };
+            let mut i = 0;
+            while i < tree.n_items() {
+                if let Some(row) = tree.item(i).and_downcast::<gtk::TreeListRow>()
+                    && row.is_expanded()
+                    && row.item().is_some_and(|o| fold.iter().any(|f| f.upcast_ref::<glib::Object>() == &o))
+                {
+                    row.set_expanded(false);
+                }
+                i += 1;
+            }
+        });
+    });
+}
+
+/// A bound list item's row and the handler saving its folding.
+type Watched = (glib::WeakRef<gtk::ListItem>, gtk::TreeListRow, glib::SignalHandlerId);
+
+/// Saves a row's folding when the user changes it.
+fn save_expansion(row: &gtk::TreeListRow) -> Option<glib::SignalHandlerId> {
+    let key = row.item().and_downcast::<FolderObject>().as_ref().and_then(collapse_key)?;
+    Some(row.connect_expanded_notify(move |row| {
+        // A row taken out of the tree, under a parent being collapsed,
+        // reports itself collapsed too.
+        if row.item().is_none() || !row.is_expandable() {
+            return;
+        }
+        let mut st = salutations_core::Settings::get();
+        if st.set_collapsed(&key.0, &key.1, !row.is_expanded())
+            && let Err(e) = st.save()
+        {
+            glib::g_warning!("salutations", "Could not save settings: {}", e);
+        }
+    }))
 }
 
 /// Takes message and folder drags; a collapsed row expands after the

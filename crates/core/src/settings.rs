@@ -22,6 +22,9 @@ const COMPOSE: &str = "compose:";
 const SYNC: &str = "sync:";
 /// Followed by the account UID.
 const FOLDERS: &str = "folders:";
+/// The account's own row among the collapsed sidebar rows; no folder has
+/// this name.
+pub const COLLAPSED_ACCOUNT: &str = "/";
 
 /// How an account checks and downloads, besides what its EDS source keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -257,6 +260,13 @@ pub struct Settings {
     /// Per account, the folders new mail is notified for; absent means
     /// INBOX only.
     pub notify_folders: std::collections::BTreeMap<String, Vec<String>>,
+    /// Per account, the sidebar rows the user collapsed: folders by full
+    /// name, and [`COLLAPSED_ACCOUNT`] for the account's own row.
+    pub collapsed: std::collections::BTreeMap<String, Vec<String>>,
+    /// Fastmail accounts organized by labels rather than folders, by UID.
+    pub organized_by_labels: Vec<String>,
+    /// The label filter bar is shown.
+    pub label_bar: bool,
     pub import_keys: ImportKeys,
     /// Tried in order after the recipient's WKD; empty for WKD alone.
     pub keyservers: Vec<String>,
@@ -298,6 +308,9 @@ impl Default for Settings {
             compose: Default::default(),
             sync: Default::default(),
             notify_folders: Default::default(),
+            collapsed: Default::default(),
+            organized_by_labels: Vec::new(),
+            label_bar: false,
             import_keys: ImportKeys::Prompt,
             keyservers: DEFAULT_KEYSERVERS.map(String::from).to_vec(),
         }
@@ -382,6 +395,7 @@ impl Settings {
         s.newest_first = kf.boolean(VIEW, "newest-first").unwrap_or(true);
         s.show_markdown_marks = kf.boolean(VIEW, "markdown-marks").unwrap_or(false);
         s.threaded = kf.boolean(VIEW, "threaded").unwrap_or(true);
+        s.label_bar = kf.boolean(VIEW, "label-bar").unwrap_or(false);
         s.list_width = kf.double(WINDOW, "list-width").ok().filter(|w| w.is_finite() && *w > 0.0);
         s.message_below = kf.boolean(VIEW, "message-below").unwrap_or(false);
         s.compact_headers = kf.boolean(VIEW, "compact-headers").unwrap_or(false);
@@ -405,6 +419,12 @@ impl Settings {
             let Some(uid) = group.strip_prefix(FOLDERS).filter(|u| !u.is_empty()) else { continue };
             if let Ok(list) = kf.string_list(group, "notify") {
                 s.notify_folders.insert(uid.to_string(), list.iter().map(|f| f.to_string()).collect());
+            }
+            if let Ok(list) = kf.string_list(group, "collapsed") {
+                s.collapsed.insert(uid.to_string(), list.iter().map(|f| f.to_string()).collect());
+            }
+            if kf.string(group, "organize").is_ok_and(|v| v == "labels") {
+                s.organized_by_labels.push(uid.to_string());
             }
         }
         for group in kf.groups().iter() {
@@ -473,6 +493,7 @@ impl Settings {
         kf.set_boolean(VIEW, "newest-first", self.newest_first);
         kf.set_boolean(VIEW, "markdown-marks", self.show_markdown_marks);
         kf.set_boolean(VIEW, "threaded", self.threaded);
+        kf.set_boolean(VIEW, "label-bar", self.label_bar);
         kf.set_boolean(BACKGROUND, "run", self.run_in_background);
         kf.set_boolean(BACKGROUND, "autostart", self.autostart);
         kf.set_string(NOTIFY, "silent", &self.silent_accounts.join(";"));
@@ -521,6 +542,12 @@ impl Settings {
         for (uid, list) in &self.notify_folders {
             kf.set_value(&format!("{FOLDERS}{uid}"), "notify", &raw_list(list));
         }
+        for (uid, list) in &self.collapsed {
+            kf.set_value(&format!("{FOLDERS}{uid}"), "collapsed", &raw_list(list));
+        }
+        for uid in &self.organized_by_labels {
+            kf.set_string(&format!("{FOLDERS}{uid}"), "organize", "labels");
+        }
         kf.set_string(CRYPTO, "import-keys", self.import_keys.key());
         kf.set_value(CRYPTO, "keyservers", &raw_list(&self.keyservers));
         let p = path();
@@ -539,10 +566,12 @@ impl Settings {
 
     /// Follows a folder renamed or moved from `old` to `new`.
     pub fn folder_renamed(&mut self, account_uid: &str, old: &str, new: &str) {
-        if let Some(list) = self.notify_folders.get_mut(account_uid) {
-            for f in list.iter_mut() {
-                if let Some(p) = crate::renamed_path(f, old, new) {
-                    *f = p;
+        for map in [&mut self.notify_folders, &mut self.collapsed] {
+            if let Some(list) = map.get_mut(account_uid) {
+                for f in list.iter_mut() {
+                    if let Some(p) = crate::renamed_path(f, old, new) {
+                        *f = p;
+                    }
                 }
             }
         }
@@ -550,8 +579,38 @@ impl Settings {
 
     /// Forgets a deleted folder and its subfolders.
     pub fn folder_deleted(&mut self, account_uid: &str, path: &str) {
-        if let Some(list) = self.notify_folders.get_mut(account_uid) {
-            list.retain(|f| !crate::within(f, path));
+        for map in [&mut self.notify_folders, &mut self.collapsed] {
+            if let Some(list) = map.get_mut(account_uid) {
+                list.retain(|f| !crate::within(f, path));
+            }
+        }
+    }
+
+    pub fn is_collapsed(&self, account_uid: &str, path: &str) -> bool {
+        self.collapsed.get(account_uid).is_some_and(|l| l.iter().any(|f| f == path))
+    }
+
+    /// Remembers whether the sidebar row `path` is collapsed; true when
+    /// that changed.
+    pub fn set_collapsed(&mut self, account_uid: &str, path: &str, collapsed: bool) -> bool {
+        let list = self.collapsed.entry(account_uid.to_string()).or_default();
+        let had = list.iter().any(|f| f == path);
+        if collapsed && !had {
+            list.push(path.to_string());
+        } else if !collapsed && had {
+            list.retain(|f| f != path);
+        }
+        had != collapsed
+    }
+
+    pub fn organizes_by_labels(&self, account_uid: &str) -> bool {
+        self.organized_by_labels.iter().any(|u| u == account_uid)
+    }
+
+    pub fn set_organized_by_labels(&mut self, account_uid: &str, on: bool) {
+        self.organized_by_labels.retain(|u| u != account_uid);
+        if on {
+            self.organized_by_labels.push(account_uid.to_string());
         }
     }
 
@@ -632,5 +691,23 @@ mod sync_tests {
             assert_eq!(refresh_from_key(&refresh_key(r)), Some(r));
         }
         assert_eq!(download_from_key("x"), None);
+    }
+}
+
+#[cfg(test)]
+mod collapsed_tests {
+    use super::*;
+
+    #[test]
+    fn rows_round_trip() {
+        // The window's label group has a control character in its name.
+        let rows = vec![COLLAPSED_ACCOUNT.to_string(), "\u{1}labels".to_string(), "Work;Clients".to_string()];
+        let kf = glib::KeyFile::new();
+        kf.set_value("folders:a", "collapsed", &raw_list(&rows));
+        let text = kf.to_data();
+        let back = glib::KeyFile::new();
+        back.load_from_data(&text, glib::KeyFileFlags::NONE).unwrap();
+        let read: Vec<String> = back.string_list("folders:a", "collapsed").unwrap().iter().map(|s| s.to_string()).collect();
+        assert_eq!(read, rows);
     }
 }

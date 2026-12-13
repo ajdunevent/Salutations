@@ -5,10 +5,12 @@ use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk::{gio, glib};
+use salutations_core::labels::{Class, LabelModel};
 use salutations_core::{Settings, origins, rules};
 
 use super::{AccountCtl, Window, folder_choices};
 use crate::folder_object::FolderObject;
+use crate::folder_prefs::{Caps, FolderItem, Kind};
 use crate::manage::{self, FolderChoice};
 use crate::folder_pane::DraggedFolder;
 
@@ -51,7 +53,43 @@ impl Window {
     /// Whether the account's folder `path` can be renamed, moved, or
     /// deleted: not Inbox and not a special folder.
     pub(super) fn changeable(ctl: &AccountCtl, path: &str) -> bool {
-        !path.eq_ignore_ascii_case("INBOX") && ctl.eng.special().is_none_or(|s| s.role_of(path).is_none())
+        !path.eq_ignore_ascii_case("INBOX")
+            && path != super::labels::LABELS_GROUP
+            && path != crate::folder_object::ALL_MAIL_ROW
+            && !ctl.account.read_only_folder(path)
+            && !Self::proton_placeholder(ctl, path)
+            && !matches!(ctl.eng.layout().class_of(path), Some(Class::Store | Class::SystemLabel | Class::Important))
+            && ctl.eng.special().is_none_or(|s| s.role_of(path).is_none())
+    }
+
+    /// What can be done with the account's folder `path`, in the menu and
+    /// the Folders pages alike. A label account's placeholders hold no
+    /// messages and do not change.
+    pub(super) fn folder_caps(ctl: &AccountCtl, path: &str, selectable: bool) -> Caps {
+        let layout = ctl.eng.layout();
+        let label = layout.is_user_label(path);
+        let fixed = !Self::changeable(ctl, path) || (layout.model.labels() && !selectable);
+        let children = match layout.model {
+            _ if ctl.account.read_only_folder(path) => false,
+            LabelModel::Folders => true,
+            // Fastmail's labels nest; its other folders are the system's.
+            LabelModel::Fastmail => path == super::labels::LABELS_GROUP || label,
+            // Gmail's labels nest; its other folders are the system's.
+            LabelModel::Gmail => path == super::labels::LABELS_GROUP || label || (!selectable && !super::gmail_container(path)),
+            // Bridge makes folders only in "Folders", labels only in
+            // "Labels", and labels do not nest.
+            LabelModel::ProtonBridge => {
+                (!label && salutations_core::within(path, salutations_core::labels::PROTON_FOLDERS)) || path == salutations_core::labels::PROTON_LABELS
+            }
+        };
+        Caps {
+            rename: !fixed,
+            moves: !fixed && !(layout.model == LabelModel::ProtonBridge && label),
+            delete: !fixed,
+            children,
+            messages: selectable,
+            role: selectable && !layout.is_label(path) && !path.eq_ignore_ascii_case("INBOX") && !ctl.account.read_only_folder(path),
+        }
     }
 
     pub(super) fn ctl_of(&self, account: &str) -> Option<Rc<AccountCtl>> {
@@ -62,6 +100,17 @@ impl Window {
     pub(super) fn folder_menu(self: &Rc<Self>, obj: &FolderObject, widget: &gtk::Widget, x: f64, y: f64) {
         let Some(ctl) = self.ctl_of(&obj.account_uid()) else { return };
         let path = obj.full_name();
+        if path == crate::folder_object::ALL_MAIL_ROW {
+            return;
+        }
+        let label_group = Self::label_parent_row(&ctl, &path);
+        let layout = ctl.eng.layout();
+        let label = layout.is_label(&path);
+        let caps = if obj.is_account() {
+            Caps { children: true, ..Default::default() }
+        } else {
+            Self::folder_caps(&ctl, &path, obj.selectable())
+        };
         let menu = gio::Menu::new();
         let group = gio::SimpleActionGroup::new();
         let add = |name: &str, label: &str, section: &gio::Menu, f: FolderAction| {
@@ -76,23 +125,31 @@ impl Window {
             section.append(Some(label), Some(&format!("folder.{name}")));
         };
         let edit = gio::Menu::new();
-        let (c, p) = (ctl.clone(), path.clone());
-        add(
-            "new",
-            "New folder…",
-            &edit,
-            Box::new(move |this| {
-                let (this, c, p) = (this.clone(), c.clone(), p.clone());
-                glib::spawn_future_local(async move {
-                    this.new_folder(&c, (!p.is_empty()).then_some(p.as_str())).await;
-                });
-            }),
-        );
-        if !obj.is_account() && Self::changeable(&ctl, &path) {
+        // Gmail's label group has its labels at the top level.
+        let (c, p) = (ctl.clone(), if path == super::labels::LABELS_GROUP { String::new() } else { path.clone() });
+        let makes_label = label_group || label || (layout.model.labels() && !obj.selectable() && !obj.is_account());
+        if caps.children {
+            add(
+                "new",
+                if makes_label { "New label…" } else { "New folder…" },
+                &edit,
+                Box::new(move |this| {
+                    let (this, c, p) = (this.clone(), c.clone(), p.clone());
+                    glib::spawn_future_local(async move {
+                        this.new_folder(&c, (!p.is_empty()).then_some(p.as_str()), makes_label).await;
+                    });
+                }),
+            );
+        }
+        if caps.rename {
             let (c, p) = (ctl.clone(), path.clone());
             add("rename", "Rename…", &edit, Box::new(move |this| this.rename_folder(&c, &p)));
+        }
+        if caps.moves {
             let (c, p) = (ctl.clone(), path.clone());
             add("move", "Move…", &edit, Box::new(move |this| this.move_folder(&c, &p)));
+        }
+        if caps.delete {
             let (c, p) = (ctl.clone(), path.clone());
             add("delete", "Delete…", &edit, Box::new(move |this| this.delete_folder(&c, &p)));
         }
@@ -103,14 +160,14 @@ impl Window {
             add("empty", &format!("Empty {name}…"), &empty, Box::new(move |this| this.empty_folder(&c, &p)));
             menu.append_section(None, &empty);
         }
-        if !obj.is_account() {
+        if !obj.is_account() && !label_group {
             let settings = gio::Menu::new();
             if !path.eq_ignore_ascii_case("INBOX") {
                 let (c, p) = (ctl.clone(), path.clone());
                 add("hide", "Hide", &settings, Box::new(move |this| this.set_folder_hidden(&c, &p, true)));
             }
             let (uid, p) = (ctl.account.uid.clone(), path.clone());
-            add("settings", "Folder settings…", &settings, Box::new(move |this| this.show_preferences_at(Some(&uid), Some(&p))));
+            add("settings", if makes_label { "Label settings…" } else { "Folder settings…" }, &settings, Box::new(move |this| this.show_preferences_at(Some(&uid), Some(&p))));
             menu.append_section(None, &settings);
         }
         let popover = gtk::PopoverMenu::from_model(Some(&menu));
@@ -172,12 +229,14 @@ impl Window {
         (0..store.n_items()).filter_map(|i| store.item(i).and_downcast::<FolderObject>()).map(|o| leaf(&o.full_name()).to_string()).collect()
     }
 
-    /// Asks for a name and creates a folder under `parent`, or at the
-    /// top. Its full name once made.
-    pub(super) async fn new_folder(self: &Rc<Self>, ctl: &Rc<AccountCtl>, parent: Option<&str>) -> Option<String> {
-        let heading = match parent.and_then(|p| ctl.obj.find(p)) {
-            Some(o) => format!("New folder in {}", o.title()),
-            None => "New folder".to_string(),
+    /// Asks for a name and creates a folder, or a label, under `parent`,
+    /// or at the top. Its full name once made.
+    pub(super) async fn new_folder(self: &Rc<Self>, ctl: &Rc<AccountCtl>, parent: Option<&str>, label: bool) -> Option<String> {
+        let parent = parent.or_else(|| Self::top_parent(ctl));
+        let kind = if label { "label" } else { "folder" };
+        let heading = match parent.filter(|p| !Self::label_parent_row(ctl, p) && !Self::proton_placeholder(ctl, p)).and_then(|p| ctl.obj.find(p)) {
+            Some(o) => format!("New {kind} in {}", o.title()),
+            None => format!("New {kind}"),
         };
         let name = self.ask_folder_name(&heading, "", "C_reate", Self::sibling_names(ctl, parent)).await?;
         let store = self.engine.store_for(&ctl.eng).ok()?;
@@ -208,7 +267,7 @@ impl Window {
                 Some((account, dest.full_name, dest.path))
             }
             manage::Picked::New => {
-                let made = self.new_folder(source, None).await?;
+                let made = self.new_folder(source, None, false).await?;
                 let path = source.obj.find(&made).map_or_else(|| made.clone(), |o| o.title());
                 Some((source.clone(), made, path))
             }
@@ -289,7 +348,7 @@ impl Window {
                         c
                     }),
             );
-            choices.retain(|c| c.full_name != here);
+            choices.retain(|c| c.full_name != here && Self::label_move_refusal(&ctl, &path, &c.full_name).is_none());
             let title = format!("Move {}", ctl.obj.find(&path).map(|o| o.title()).unwrap_or_else(|| leaf(&path).to_string()));
             let Some(dest) = manage::pick_folder(&this.window, &title, choices).await else { return };
             this.move_folder_to(&ctl, &path, &dest.full_name).await;
@@ -300,6 +359,10 @@ impl Window {
     /// with a toast that can undo it.
     pub(super) async fn move_folder_to(self: &Rc<Self>, ctl: &Rc<AccountCtl>, path: &str, parent: &str) {
         let name = leaf(path).to_string();
+        if let Some(why) = Self::label_move_refusal(ctl, path, parent) {
+            self.toast(&format!("Cannot move {name}: {}", why), false);
+            return;
+        }
         if Self::sibling_names(ctl, (!parent.is_empty()).then_some(parent)).iter().any(|n| n.eq_ignore_ascii_case(&name)) {
             self.toast(&format!("Cannot move {name}: a folder with this name is already there"), false);
             return;
@@ -331,7 +394,7 @@ impl Window {
         if !Self::changeable(&ctl, &f.full_name) {
             return;
         }
-        let parent = if target.is_account() { String::new() } else { target.full_name() };
+        let parent = if target.is_account() || target.full_name() == super::labels::LABELS_GROUP { String::new() } else { target.full_name() };
         let this = self.clone();
         glib::spawn_future_local(async move { this.move_folder_to(&ctl, &f.full_name, &parent).await });
     }
@@ -376,6 +439,7 @@ impl Window {
         glib::spawn_future_local(async move {
             let name = obj.title();
             let below = descendants(&obj).len();
+            let label = ctl.eng.layout().is_user_label(&path);
             // Counts in the folder tree are not reliable for folders never
             // opened, so the messages are not counted here.
             let trash = ctl.eng.special().and_then(|s| s.trash).filter(|t| !salutations_core::within(&path, t));
@@ -385,11 +449,19 @@ impl Window {
                 n => format!("{name} and its {n} subfolders"),
             };
             let (them, in_them) = if below == 0 { ("the folder", "it") } else { ("the folders", "them") };
+            // Deleting a label leaves its messages where they are.
             let body = match trash {
+                _ if label && ctl.eng.label_model() == LabelModel::Fastmail => "Messages keep their other labels; those left without one stay in All Mail.".to_string(),
+                _ if label => "Messages keep their other labels and stay in their folders.".to_string(),
                 Some(_) => format!("The messages in {what} will be moved to Trash, then {them} deleted."),
                 None => format!("{what} will be deleted permanently, with the messages in {in_them}. This cannot be undone."),
             };
-            let dialog = adw::AlertDialog::builder().heading(format!("Delete \u{201c}{name}\u{201d}?")).body(body).build();
+            let heading = if label {
+                format!("Delete label \u{201c}{name}\u{201d}?")
+            } else {
+                format!("Delete \u{201c}{name}\u{201d}?")
+            };
+            let dialog = adw::AlertDialog::builder().heading(heading).body(body).build();
             dialog.add_responses(&[("cancel", "_Cancel"), ("delete", "_Delete")]);
             dialog.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
             dialog.set_default_response(Some("cancel"));
@@ -426,17 +498,36 @@ impl Window {
     }
 }
 
-fn items(store: &gio::ListStore) -> Vec<crate::folder_prefs::FolderItem> {
+fn items(ctl: &AccountCtl, store: &gio::ListStore) -> Vec<FolderItem> {
     (0..store.n_items())
         .filter_map(|i| store.item(i).and_downcast::<FolderObject>())
-        .map(|o| crate::folder_prefs::FolderItem {
+        .filter(|o| o.full_name() != crate::folder_object::ALL_MAIL_ROW)
+        .map(|o| FolderItem {
             full_name: o.full_name(),
             title: o.title(),
             icon: o.icon_name(),
             hidden: o.hidden(),
-            children: items(o.children()),
+            caps: Window::folder_caps(ctl, &o.full_name(), o.selectable()),
+            children: items(ctl, o.children()),
         })
         .collect()
+}
+
+/// The account's folders, or its labels: a label account's labels are
+/// under its label group, kept apart from its folders.
+fn tree(ctl: &AccountCtl, kind: Kind) -> Vec<FolderItem> {
+    let group = match ctl.eng.layout().model {
+        LabelModel::Folders => None,
+        LabelModel::Gmail | LabelModel::Fastmail => Some(super::labels::LABELS_GROUP),
+        LabelModel::ProtonBridge => Some(salutations_core::labels::PROTON_LABELS),
+    };
+    let all = items(ctl, ctl.obj.children());
+    match (kind, group) {
+        (Kind::Folders, None) => all,
+        (Kind::Labels, None) => Vec::new(),
+        (Kind::Folders, Some(g)) => all.into_iter().filter(|i| i.full_name != g).collect(),
+        (Kind::Labels, Some(g)) => all.into_iter().find(|i| i.full_name == g).map(|i| i.children).unwrap_or_default(),
+    }
 }
 
 impl Window {
@@ -444,7 +535,18 @@ impl Window {
     pub(super) fn folder_hooks(self: &Rc<Self>) -> crate::folder_prefs::FolderHooks {
         use crate::folder_prefs::FolderOp;
         let w = Rc::downgrade(self);
-        let tree = Rc::new(move |uid: &str| w.upgrade().and_then(|t| t.ctl_of(uid)).map(|c| items(c.obj.children())).unwrap_or_default());
+        let tree = Rc::new(move |uid: &str, kind: Kind| w.upgrade().and_then(|t| t.ctl_of(uid)).map(|c| tree(&c, kind)).unwrap_or_default());
+        let w = Rc::downgrade(self);
+        let labels = Rc::new(move |uid: &str| w.upgrade().and_then(|t| t.ctl_of(uid)).is_some_and(|c| c.eng.label_model().labels()));
+        let w = Rc::downgrade(self);
+        let fastmail = Rc::new(move |uid: &str| w.upgrade().and_then(|t| t.ctl_of(uid)).is_some_and(|c| c.account.is_fastmail()));
+        let w = Rc::downgrade(self);
+        let organize = Rc::new(move |uid: &str| {
+            let Some(this) = w.upgrade() else { return };
+            if let Some(c) = this.ctl_of(uid) {
+                this.engine.account_changed(&c.eng, "organize");
+            }
+        });
         let w = Rc::downgrade(self);
         let special = Rc::new(move |uid: &str| w.upgrade().and_then(|t| t.ctl_of(uid)).and_then(|c| c.eng.special()).unwrap_or_default());
         let w = Rc::downgrade(self);
@@ -469,9 +571,13 @@ impl Window {
             };
             let Some(ctl) = this.ctl_of(&account) else { return };
             match op {
-                FolderOp::New { parent, .. } => {
+                FolderOp::New { parent, label, .. } => {
+                    // Gmail's labels go at the top; Proton's in "Labels".
+                    let parent = parent.or_else(|| {
+                        (label && ctl.eng.label_model() == LabelModel::ProtonBridge).then(|| salutations_core::labels::PROTON_LABELS.to_string())
+                    });
                     glib::spawn_future_local(async move {
-                        this.new_folder(&ctl, parent.as_deref()).await;
+                        this.new_folder(&ctl, parent.as_deref(), label).await;
                     });
                 }
                 FolderOp::Rename { path, name, .. } => {
@@ -490,7 +596,7 @@ impl Window {
                 FolderOp::SetHidden { path, hidden, .. } => this.set_folder_hidden(&ctl, &path, hidden),
             }
         });
-        crate::folder_prefs::FolderHooks { tree, special, store, specific, act }
+        crate::folder_prefs::FolderHooks { tree, labels, fastmail, organize, special, store, specific, act }
     }
 
     /// Gives the folder `path` the role `role` (None: no role), taking it

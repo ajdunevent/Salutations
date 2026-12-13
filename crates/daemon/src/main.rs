@@ -6,9 +6,11 @@
 mod daemon;
 mod images;
 mod inbox;
+mod labels;
 mod notify;
 mod outbox;
 mod people;
+mod placeholder;
 mod status;
 
 use std::cell::RefCell;

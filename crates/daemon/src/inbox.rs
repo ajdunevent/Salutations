@@ -620,6 +620,7 @@ impl Daemon {
         let mut kept = Vec::new();
         let mut waiting = Vec::new();
         let mut filed: Vec<(Filing, Vec<String>)> = Vec::new();
+        let mut labelled: Vec<(String, Vec<String>)> = Vec::new();
         let mut matched = 0;
         for uid in uids {
             let facts = match self.facts(folder, &uid, headers).await {
@@ -648,6 +649,12 @@ impl Daemon {
             if mask != 0 {
                 folder.set_message_flags(&uid, mask, set);
             }
+            for l in &out.labels {
+                match labelled.iter_mut().find(|(x, _)| x == l) {
+                    Some((_, list)) => list.push(uid.clone()),
+                    None => labelled.push((l.clone(), vec![uid.clone()])),
+                }
+            }
             match out.file {
                 Some(f) => match filed.iter_mut().find(|(g, _)| *g == f) {
                     Some((_, list)) => list.push(uid),
@@ -656,8 +663,19 @@ impl Daemon {
                 None => kept.push(uid),
             }
         }
+        // Labels go on before filing, so each copy comes from where the
+        // message arrived.
+        let mut added = Vec::new();
+        if self.is_label_account(acct.uid()) {
+            for (label, uids) in labelled {
+                let steps = self.plan_labels(acct, folder, &uids, &salutations_core::labels::Action::AddLabel(label.clone()), &[]);
+                if self.run_label_steps(acct, steps).await {
+                    added.push((label, uids));
+                }
+            }
+        }
         for (filing, uids) in filed {
-            if !self.file_by_rule(acct, folder, &filing, &uids).await {
+            if !self.file_by_rule(acct, folder, &filing, &uids, &added).await {
                 kept.extend(uids);
             }
         }
@@ -668,8 +686,21 @@ impl Daemon {
     }
 
     /// Makes the move a rule asks for; false when there is nowhere to go.
-    async fn file_by_rule(self: &Rc<Self>, acct: &AccountState, folder: &camel::Folder, filing: &Filing, uids: &[String]) -> bool {
+    /// `added`: the labels the rules just put on the messages.
+    async fn file_by_rule(
+        self: &Rc<Self>,
+        acct: &AccountState,
+        folder: &camel::Folder,
+        filing: &Filing,
+        uids: &[String],
+        added: &[(String, Vec<String>)],
+    ) -> bool {
         let special = acct.special().unwrap_or_default();
+        // Gmail's Archive takes the Inbox label away; it has no folder.
+        if *filing == Filing::Archive && self.labels(acct.uid()).layout.borrow().model == salutations_core::labels::LabelModel::Gmail {
+            let steps = self.plan_labels(acct, folder, uids, &salutations_core::labels::Action::Archive, added);
+            return !steps.is_empty() && self.run_label_steps(acct, steps).await;
+        }
         let dest = match filing {
             Filing::Folder(f) => Some(f.clone()),
             Filing::Archive => special.archive,
@@ -691,6 +722,12 @@ impl Daemon {
             }
             Filing::Trash if settings.read_on_delete => set_flags(folder, uids, SEEN, SEEN),
             _ => {}
+        }
+        if self.is_label_account(acct.uid()) {
+            use salutations_core::labels::Action;
+            let action = if *filing == Filing::Archive { Action::Archive } else { Action::Move(dest) };
+            let steps = self.plan_labels(acct, folder, uids, &action, added);
+            return !steps.is_empty() && self.run_label_steps(acct, steps).await;
         }
         self.move_now(acct, folder, uids, &dest).await
     }

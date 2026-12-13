@@ -139,6 +139,22 @@ pub fn hid(account: &str, folder: &str) {
     }
 }
 
+/// Whether `folder` was hidden by default already: that happens once, and
+/// after that showing it is up to the user.
+pub fn hidden_by_default(account: &str, folder: &str) -> bool {
+    list(&load(), account, "hidden-by-default").iter().any(|p| p == folder)
+}
+
+pub fn set_hidden_by_default(account: &str, folder: &str) {
+    let kf = load();
+    let mut done = list(&kf, account, "hidden-by-default");
+    if !done.iter().any(|p| p == folder) {
+        done.push(folder.to_string());
+        set_list(&kf, account, "hidden-by-default", &done);
+        save(&kf);
+    }
+}
+
 /// Follows a rename or move of `old` (and its subfolders) to `new`.
 pub fn renamed(account: &str, old: &str, new: &str) {
     let kf = load();

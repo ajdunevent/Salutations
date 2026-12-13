@@ -15,6 +15,7 @@ use salutations_core::{Account, Settings, SpecialFolders};
 use crate::mail::camel::Session;
 
 use crate::folder_object::{FolderObject, SyncState};
+use salutations_core::labels::Action;
 use crate::folder_pane::{DraggedMessages, FolderPane};
 use crate::manage::{self, FolderChoice};
 use crate::remote::{self, Request};
@@ -30,6 +31,7 @@ mod expiry;
 mod folders;
 mod import;
 mod keys;
+mod labels;
 mod outbox;
 mod rule_runner;
 mod unified;
@@ -127,7 +129,27 @@ struct Job {
     permanent: bool,
     /// Of `uids`, those marked read on the way.
     unread: Vec<String>,
+    /// Copied, not moved: in a label account, a label added.
+    copy: bool,
+    undo: UndoKind,
     state: RefCell<JobState>,
+}
+
+/// How a job's undo puts its messages back.
+#[derive(Clone, PartialEq)]
+enum UndoKind {
+    /// Moves them back.
+    Back,
+    /// Copies them back: Gmail's Archive moved the Inbox copy into All
+    /// Mail, which stays.
+    CopyBack,
+    /// Moves the new copies to this folder: Gmail's move to the Inbox
+    /// copies, and is undone by archiving.
+    MoveTo(String),
+    /// Copies these (folder, UID) back to where the job's messages were:
+    /// Fastmail's Archive deleted the Inbox copies of messages that have
+    /// other copies.
+    CopyFrom(Vec<(String, String)>),
 }
 
 enum JobState {
@@ -146,9 +168,10 @@ impl Job {
         matches!(*self.state.borrow(), JobState::Waiting)
     }
 
-    /// Waiting or running: its messages are left out of the list.
+    /// Waiting or running: its messages are left out of the list, unless
+    /// they are only being copied.
     fn pending(&self) -> bool {
-        matches!(*self.state.borrow(), JobState::Waiting | JobState::Running)
+        !self.copy && matches!(*self.state.borrow(), JobState::Waiting | JobState::Running)
     }
 }
 
@@ -160,6 +183,9 @@ struct OpenFolder {
     /// Every folder shown: one, or each Inbox of the Unified Inbox.
     parts: Vec<(Rc<AccountCtl>, camel::Folder, remote::HandlerId)>,
     unified: bool,
+    /// The label view: All Mail filtered by labels, listed from the label
+    /// folders.
+    labels: bool,
 }
 
 impl OpenFolder {
@@ -219,6 +245,9 @@ pub struct Window {
     search_button: gtk::ToggleButton,
     /// Shows its accent colour while a filter is on.
     filter_button: gtk::MenuButton,
+    /// Shows the label filter bar; for label accounts.
+    label_button: gtk::ToggleButton,
+    label_bar: Rc<crate::labels::LabelFilterBar>,
     filter_empty: adw::StatusPage,
     /// Over the list while the Unified Inbox is open with every account
     /// excluded from it.
@@ -441,16 +470,27 @@ impl Window {
                     .build(),
             );
             let filters = gio::Menu::new();
-            filters.append(Some("_All messages"), Some("win.filter::all"));
-            filters.append(Some("_Unread"), Some("win.filter::unread"));
-            filters.append(Some("_Starred"), Some("win.filter::starred"));
-            filters.append(Some("With _attachments"), Some("win.filter::attachments"));
+            let layers = gio::Menu::new();
+            layers.append(Some("_Unread"), Some("win.filter-unread"));
+            layers.append(Some("_Starred"), Some("win.filter-starred"));
+            layers.append(Some("With _attachments"), Some("win.filter-attachments"));
+            filters.append_section(None, &layers);
+            let clear = gio::Menu::new();
+            clear.append(Some("Show _all messages"), Some("win.filter-clear"));
+            filters.append_section(None, &clear);
             let filter_button = gtk::MenuButton::builder()
                 .icon_name("salutations-filter-symbolic")
                 .tooltip_text("Show")
                 .menu_model(&filters)
                 .build();
             list_header.pack_end(&filter_button);
+            let label_button = gtk::ToggleButton::builder()
+                .icon_name("salutations-label-symbolic")
+                .tooltip_text("Filter by label")
+                .active(Settings::get().label_bar)
+                .visible(false)
+                .build();
+            list_header.pack_end(&label_button);
             // Selection mode adds a toolbar under the header bar (and under
             // the search bar when it is open).
             let select_menu = gio::Menu::new();
@@ -479,6 +519,8 @@ impl Window {
             let search = Search::new();
             list_view.add_top_bar(&search.bar);
             list_view.add_top_bar(&select_bar);
+            let label_bar = crate::labels::LabelFilterBar::new();
+            list_view.add_top_bar(&label_bar.revealer);
             let pause_banner = adw::Banner::builder()
                 .title("Syncing is paused for power save mode")
                 .button_label("Preferences")
@@ -500,8 +542,7 @@ impl Window {
                 .child(
                     &gtk::Button::builder()
                         .label("Show all messages")
-                        .action_name("win.filter")
-                        .action_target(&"all".to_variant())
+                        .action_name("win.filter-clear")
                         .halign(gtk::Align::Center)
                         .css_classes(["pill"])
                         .build(),
@@ -806,6 +847,8 @@ impl Window {
                 unread_before: RefCell::new(Vec::new()),
                 queue: RefCell::new(Vec::new()),
                 filter_button,
+                label_button,
+                label_bar,
                 filter_empty,
                 unified_empty,
                 working: RefCell::new(HashSet::new()),
@@ -969,6 +1012,9 @@ impl Window {
         self.list.connect_drag(move |folder, uids, thread| {
             let this = weak.upgrade()?;
             let ctl = this.account_of(&folder)?;
+            if this.read_only(&folder) {
+                return None;
+            }
             let m = DraggedMessages { account_uid: ctl.obj.account_uid(), folder, uids, thread };
             Some(gtk::gdk::ContentProvider::for_value(&m.to_value()))
         });
@@ -991,9 +1037,11 @@ impl Window {
             self.viewer.set_contact_ctx(ctx.clone());
             self.composer.set_contact_ctx(ctx);
         }
+        self.connect_labels();
         let weak = Rc::downgrade(self);
         self.viewer.connect_shown(move |folder, uid| {
             if let Some(this) = weak.upgrade() {
+                this.update_viewer_labels();
                 this.start_read_timer(folder, uid);
                 this.update_viewer_read();
                 this.consider_keys(folder);
@@ -1025,6 +1073,7 @@ impl Window {
                 _ if typing => return glib::Propagation::Proceed,
                 (Key::m, m) if m.is_empty() => "toggle-read",
                 (Key::a, m) if m.is_empty() => "archive",
+                (Key::l, m) if m.is_empty() => "label",
                 (Key::Delete | Key::KP_Delete, m) if m.is_empty() => "delete",
                 (Key::Delete | Key::KP_Delete, M::SHIFT_MASK) => "delete-permanently",
                 (Key::z, M::CONTROL_MASK) => "undo",
@@ -1084,6 +1133,14 @@ impl Window {
             });
             win.add_action(&a);
         }
+        let weak = Rc::downgrade(self);
+        let label = gio::SimpleAction::new("label", None);
+        label.connect_activate(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                this.open_label_picker();
+            }
+        });
+        win.add_action(&label);
         let weak = Rc::downgrade(self);
         let search = gio::SimpleAction::new("search", None);
         search.connect_activate(move |_, _| {
@@ -1153,18 +1210,32 @@ impl Window {
             }
         });
         win.add_action(&threads);
-        let weak = Rc::downgrade(self);
-        let filter = gio::SimpleAction::new_stateful("filter", Some(glib::VariantTy::STRING), &"all".to_variant());
-        filter.connect_change_state(move |a, v| {
-            let Some(v) = v else { return };
-            a.set_state(v);
-            if let Some(this) = weak.upgrade() {
-                let name = v.get::<String>().unwrap_or_default();
-                this.list.set_filter(crate::message_list::Filter::from_name(&name));
+        for name in ["filter-unread", "filter-starred", "filter-attachments"] {
+            let weak = Rc::downgrade(self);
+            let action = gio::SimpleAction::new_stateful(name, None, &false.to_variant());
+            action.connect_change_state(move |a, v| {
+                let Some(on) = v.and_then(|v| v.get::<bool>()) else { return };
+                a.set_state(&on.to_variant());
+                let Some(this) = weak.upgrade() else { return };
+                let mut f = this.list.filter();
+                match a.name().as_str() {
+                    "filter-unread" => f.unread = on,
+                    "filter-starred" => f.starred = on,
+                    _ => f.attachments = on,
+                }
+                this.list.set_filter(f);
                 this.update_filter();
+            });
+            win.add_action(&action);
+        }
+        let weak = Rc::downgrade(self);
+        let clear = gio::SimpleAction::new("filter-clear", None);
+        clear.connect_activate(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                this.clear_filter();
             }
         });
-        win.add_action(&filter);
+        win.add_action(&clear);
         let weak = Rc::downgrade(self);
         self.viewer.set_account_address(move |folder| {
             let this = weak.upgrade()?;
@@ -1474,6 +1545,7 @@ impl Window {
         self.select_buttons.set_flags(unread, starred);
         let (place, has_junk) = self.place_of(&checked);
         self.select_buttons.set_place(place, has_junk);
+        self.select_buttons.set_labels(self.label_accounts_only(&checked));
         self.viewer.show_count(n);
         self.lock_search(n > 0);
         self.update_targets();
@@ -1704,6 +1776,8 @@ impl Window {
                 counts(obj, &n.children, open);
             }
         }
+        let grouped = Self::group_labels(ctl, nodes);
+        let nodes = grouped.as_slice();
         let (mut a, mut b) = (Vec::new(), Vec::new());
         names(nodes, &mut a);
         existing(ctl.obj.children(), &mut b);
@@ -1717,6 +1791,15 @@ impl Window {
             counts(&ctl.obj, nodes, open.as_deref());
             return;
         }
+        // The label view's row, such as Fastmail's All Mail, is no folder
+        // of its parts.
+        let open_row = self
+            .open
+            .borrow()
+            .as_ref()
+            .filter(|o| o.labels && Rc::ptr_eq(&o.account, ctl))
+            .map(|o| o.obj.full_name())
+            .or_else(|| open.clone());
         let objs: Vec<FolderObject> = nodes.iter().map(|n| FolderObject::folder(&ctl.account.uid, n)).collect();
         let children = ctl.obj.children();
         children.splice(0, children.n_items(), &objs);
@@ -1725,6 +1808,7 @@ impl Window {
                 o.set_icon_name(icon);
             }
         }
+        Self::label_icons(ctl);
         // A rebuilt tree drops the selection; restore it, or open INBOX
         // of the first account on first load.
         // A folder hidden from elsewhere while open gives way to Inbox.
@@ -1734,7 +1818,8 @@ impl Window {
         let restored = if unified_open {
             (!self.folders.selected().is_some_and(|o| o.unified())).then(|| self.unified.clone())
         } else {
-            open.as_deref()
+            open_row
+                .as_deref()
                 .and_then(|name| if hidden_by(ctl, name).is_some() { ctl.obj.find("INBOX") } else { ctl.obj.find(name) })
         };
         let reselect = restored.or_else(|| {
@@ -1751,6 +1836,12 @@ impl Window {
     }
 
     fn open_folder(self: &Rc<Self>, obj: &FolderObject) {
+        if obj.full_name() == labels::LABELS_GROUP {
+            return;
+        }
+        if !obj.unified() && self.open_label_row(obj) {
+            return;
+        }
         self.unified_empty.set_visible(false);
         if obj.unified() {
             if !self.open.borrow().as_ref().is_some_and(|o| o.unified) {
@@ -1762,6 +1853,7 @@ impl Window {
         // folder stays open and only its row object is swapped.
         if let Some(o) = self.open.borrow_mut().as_mut()
             && !o.unified
+            && !o.labels
             && o.obj.account_uid() == obj.account_uid()
             && o.obj.full_name() == obj.full_name()
         {
@@ -1809,12 +1901,9 @@ impl Window {
             });
             let archive = ctl.eng.special().as_ref().and_then(|s| s.archive.clone());
             this.list.set_in_archive(archive.as_deref() == folder.full_name().as_deref());
+            this.list.set_read_only(ctl.account.read_only_folder(&obj.full_name()));
             this.list.set_folder(Some(&folder), ctl.account.address.clone());
             this.report_shown();
-            // A new folder starts unfiltered.
-            if let Some(a) = this.window.lookup_action("filter").and_downcast::<gio::SimpleAction>() {
-                a.set_state(&"all".to_variant());
-            }
             this.update_filter();
             crate::debug::log(&format!("{}: {} listed", ctl.account.uid, obj.full_name()));
             if let Some(s) = folder.folder_summary() {
@@ -1827,13 +1916,17 @@ impl Window {
                 folder: folder.clone(),
                 parts: vec![(ctl, folder.clone(), handler)],
                 unified: false,
+                labels: false,
             });
+            this.update_label_bar();
             this.update_pause_banner();
             this.update_empty_banner();
             this.update_outbox_notes();
-            // A search of the folder follows it to the new one.
-            if this.showing_results() && this.search.scope() == search::Scope::Folder {
-                this.run_search(this.search.query(), search::Scope::Folder);
+            // A search of the folder follows it to the new one, and one
+            // narrowed by labels drops the labels with the old folder.
+            let scope = this.search.scope();
+            if this.showing_results() && (scope == search::Scope::Folder || (scope == search::Scope::Account && this.search_narrowed())) {
+                this.run_search(this.search.query(), scope);
             }
             let _ = folder.refresh_info_future(glib::ffi::G_PRIORITY_DEFAULT).await;
         });
@@ -1850,7 +1943,8 @@ impl Window {
             let ctl = o.parts.iter().find(|(_, f, _)| f == folder).map(|(c, ..)| c.clone());
             ctl.and_then(|c| c.obj.find(&folder.full_name().map(|n| n.to_string()).unwrap_or_default()))
         } else {
-            Some(o.obj.clone())
+            // Fastmail's All Mail has no count of its own.
+            (o.parts.len() == 1).then(|| o.obj.clone())
         };
         if let (Some(s), Some(obj)) = (folder.folder_summary(), obj) {
             obj.set_unread(s.unread_count() as i32 - self.hidden_unread(folder));
@@ -1886,7 +1980,7 @@ impl Window {
     fn start_read_timer(self: &Rc<Self>, folder: &camel::Folder, uid: &str) {
         self.cancel_read_timer();
         let settings = Settings::get();
-        if !settings.mark_read || settings.read_on_response || folder.message_flags(uid) & SEEN != 0 {
+        if !settings.mark_read || settings.read_on_response || folder.message_flags(uid) & SEEN != 0 || self.read_only(folder) {
             return;
         }
         if settings.mark_read_delay == 0 {
@@ -1938,6 +2032,7 @@ impl Window {
         let msgs: Vec<(camel::Folder, String)> = current.into_iter().collect();
         let (place, has_junk) = self.place_of(&msgs);
         self.viewer_buttons.set_place(place, has_junk);
+        self.viewer_buttons.set_labels(self.label_accounts_only(&msgs));
         self.viewer_buttons.set_visible(!msgs.is_empty() && !self.list.select_mode());
         if self.showing_results() {
             self.search.refresh_flags();
@@ -1961,6 +2056,7 @@ impl Window {
             }
         };
         let has_junk = |t: &Target| t.account.eng.special().as_ref().is_some_and(|s| s.junk.is_some());
+        let read_only = targets.iter().any(|t| self.read_only(&t.folder));
         let rules = [
             ("delete", check(&|t| place(t) != Place::Trash, "not for messages in Trash")),
             (
@@ -1979,7 +2075,22 @@ impl Window {
             ("junk", check(&|t| place(t) != Place::Junk && has_junk(t), "not for messages in Junk")),
             (
                 "archive",
-                check(&|t| place(t) != Place::Trash && !is_archive(&t.account, &t.folder), "not for messages in Trash or Archive"),
+                check(
+                    &|t| {
+                        if self.uses_labels(t) {
+                            return self.plan_label_action(t, &Action::Archive).is_ok_and(|s| !s.is_empty());
+                        }
+                        place(t) != Place::Trash && !is_archive(&t.account, &t.folder)
+                    },
+                    "not for messages in Trash or Archive, or not in the Inbox",
+                ),
+            ),
+            (
+                "label",
+                check(
+                    &|t| self.uses_labels(t) && !matches!(place(t), Place::Trash | Place::Junk) && Rc::ptr_eq(&t.account, &targets[0].account),
+                    "only for messages of one label account outside Trash and Junk",
+                ),
             ),
             ("move", (has, None)),
             ("toggle-read", (has, None)),
@@ -1988,6 +2099,7 @@ impl Window {
         // Delete (the key) still deletes permanently in Trash.
         for (name, (on, why)) in rules {
             let on = if name == "delete" { has } else { on };
+            let (on, why) = if read_only { (false, has.then_some("not for messages waiting to be sent")) } else { (on, why) };
             if let Some(a) = self.window.lookup_action(name).and_downcast::<gio::SimpleAction>() {
                 a.set_enabled(on);
             }
@@ -2047,6 +2159,8 @@ impl Window {
                 self.update_outbox_notes();
             }
             Request::Toast(text) => self.toast(&text, false),
+            Request::Labels(account) => self.labels_changed(&account),
+            Request::LabelsLoaded(account) => self.labels_loaded(&account),
             // The open folder keeps its own count, which leaves out
             // messages whose move is waiting.
             Request::Unread(account, folder, n) => {
@@ -2161,29 +2275,59 @@ impl Window {
         self.accounts.borrow().iter().find(|c| c.eng.store().as_ref() == Some(&store)).cloned()
     }
 
-    /// The filter button's look and the empty-list notice follow the filter.
+    /// The filter menu, the filter button's look, the label bar, and the
+    /// empty-list notice follow the list's filter.
     fn update_filter(&self) {
-        use crate::message_list::Filter;
         let filter = self.list.filter();
-        let (tip, empty) = match filter {
-            Filter::All => ("Show", ""),
-            Filter::Unread => ("Showing unread messages", "No unread messages"),
-            Filter::Starred => ("Showing starred messages", "No starred messages"),
-            Filter::Attachments => ("Showing messages with attachments", "No messages with attachments"),
-        };
-        self.filter_button.set_tooltip_text(Some(tip));
-        if filter == Filter::All {
-            self.filter_button.remove_css_class("filter-on");
-        } else {
-            self.filter_button.add_css_class("filter-on");
+        for (name, on) in [("filter-unread", filter.unread), ("filter-starred", filter.starred), ("filter-attachments", filter.attachments)] {
+            if let Some(a) = self.window.lookup_action(name).and_downcast::<gio::SimpleAction>() {
+                a.set_state(&on.to_variant());
+            }
         }
+        let mut shown = Vec::new();
+        if filter.unread {
+            shown.push("unread".to_string());
+        }
+        if filter.starred {
+            shown.push("starred".to_string());
+        }
+        if filter.attachments {
+            shown.push("with attachments".to_string());
+        }
+        if !filter.labels.is_empty() {
+            shown.push(if filter.labels.len() == 1 { "with the label".to_string() } else { "with the labels".to_string() });
+        }
+        let tip = if shown.is_empty() { "Show".to_string() } else { format!("Showing messages {}", unified::join_names(&shown)) };
+        self.filter_button.set_tooltip_text(Some(&tip));
+        if filter.active() {
+            self.filter_button.add_css_class("filter-on");
+        } else {
+            self.filter_button.remove_css_class("filter-on");
+        }
+        let empty = match (filter.unread, filter.starred, filter.attachments, filter.labels.is_empty()) {
+            (true, false, false, true) => "No unread messages",
+            (false, true, false, true) => "No starred messages",
+            (false, false, true, true) => "No messages with attachments",
+            _ => "No matching messages",
+        };
         self.filter_empty.set_title(empty);
+        self.update_label_bar();
         self.update_filter_empty();
     }
 
     fn update_filter_empty(&self) {
-        let filtered = self.list.filter() != crate::message_list::Filter::All;
+        let filtered = self.list.filter().active();
         self.filter_empty.set_visible(filtered && self.list.is_empty());
+    }
+
+    /// "Show all messages": every layer off.
+    fn clear_filter(self: &Rc<Self>) {
+        if self.label_view_open() {
+            self.leave_label_view();
+            return;
+        }
+        self.list.set_filter(crate::message_list::Filter::default());
+        self.update_filter();
     }
 
     /// The folder's name over the list, or "Search" while a search spans
@@ -2198,10 +2342,13 @@ impl Window {
             (true, search::Scope::Account) if o.unified => ("Search".to_string(), "Unified Inbox accounts".to_string()),
             (true, search::Scope::Account) => ("Search".to_string(), account),
             (true, search::Scope::All) => ("Search".to_string(), "All accounts".to_string()),
+            _ if o.labels => (self.label_view_title(&o.account), account),
             _ => (o.obj.title(), account),
         };
         self.title.set_title(&title);
         self.title.set_subtitle(&subtitle);
+        drop(open);
+        self.update_label_bar();
     }
 
     /// A pull on the list: the search runs again, or the open folder is
@@ -2352,6 +2499,7 @@ impl Window {
     fn run_search(self: &Rc<Self>, query: String, scope: search::Scope) {
         self.cancel_search();
         self.search.clear();
+        self.clear_search_labels();
         let generation = self.search_gen.get() + 1;
         self.search_gen.set(generation);
         if query.is_empty() {
@@ -2390,7 +2538,27 @@ impl Window {
                         // Gmail's Starred, Important, and All Mail show
                         // messages kept in other folders too; searched
                         // last, they add only those found nowhere else.
-                        if ctl.account.is_gmail() {
+                        let layout = ctl.eng.layout();
+                        // Fastmail's Archive has All Mail's place in the pane.
+                        if layout.model == salutations_core::labels::LabelModel::Fastmail
+                            && let Some(archive) = ctl.eng.special().and_then(|s| s.archive)
+                            && !choices.iter().any(|c| c.full_name == archive)
+                        {
+                            choices.push(FolderChoice {
+                                account: ctl.account.uid.clone(),
+                                full_name: archive.clone(),
+                                path: archive.clone(),
+                                title: archive,
+                                icon: "salutations-archive-symbolic".to_string(),
+                                depth: 0,
+                                heading: false,
+                            });
+                        }
+                        if layout.model.labels() && !layout.folders.is_empty() {
+                            choices.sort_by_key(|c| layout.view_only(&c.full_name));
+                        } else if ctl.account.is_gmail() {
+                            // Before the background process has classified
+                            // the folders.
                             let special = ctl.eng.special().unwrap_or_default();
                             choices.sort_by_key(|c| gmail_view(&c.full_name, &special));
                         }
@@ -2442,7 +2610,8 @@ impl Window {
                     if !current(&this) {
                         return;
                     }
-                    this.search.add(&ctl.account.uid, &folder, &uids, loc.as_deref(), ctl.account.is_gmail());
+                    let uids = this.label_hits(&ctl, &folder, uids, scope);
+                    this.search.add(&ctl.account.uid, &folder, &uids, loc.as_deref(), ctl.account.is_gmail() || ctl.eng.label_model().labels());
                     list.push((folder, loc));
                 }
                 opened.push((ctl, list));
@@ -2476,7 +2645,8 @@ impl Window {
                         if this.search_gen.get() != generation || cancel.is_cancelled() {
                             return;
                         }
-                        this.search.add(&ctl.account.uid, &folder, &uids, loc.as_deref(), ctl.account.is_gmail());
+                        let uids = this.label_hits(&ctl, &folder, uids, scope);
+                        this.search.add(&ctl.account.uid, &folder, &uids, loc.as_deref(), ctl.account.is_gmail() || ctl.eng.label_model().labels());
                     }
                     if this.search_gen.get() == generation {
                         this.set_searching(this.searching.get().saturating_sub(1));
@@ -2496,10 +2666,24 @@ impl Window {
         if dest_account.account.uid != account.account.uid {
             dest.path = format!("{} / {}", dest_account.account.display_name(), dest.path);
         }
+        if dest_account.account.read_only_folder(&dest.full_name) {
+            self.toast(&format!("Messages can't be moved to {}", dest.title), false);
+            return;
+        }
+        let layout = dest_account.eng.layout();
+        if layout.model.labels() && !layout.is_place(&dest.full_name, &dest_account.eng.special().unwrap_or_default()) {
+            self.toast(salutations_core::labels::Refusal::NotAPlace.reason(), false);
+            return;
+        }
         let t = Target { account, folder: m.folder, uids: m.uids, thread: m.thread };
         let this = self.clone();
         glib::spawn_future_local(async move {
-            this.transfer(&t, &dest_account, &dest.full_name, &format!("moved to {}", dest.path)).await;
+            let verb = format!("moved to {}", dest.path);
+            if Rc::ptr_eq(&t.account, &dest_account) && this.uses_labels(&t) {
+                this.label_transfer(&t, Action::Move(dest.full_name), &verb).await;
+                return;
+            }
+            this.transfer(&t, &dest_account, &dest.full_name, &verb).await;
         });
     }
 
@@ -2510,6 +2694,9 @@ impl Window {
     /// `op` on messages from one or more folders. Move asks for the folder
     /// once; flags are set across all of them at once.
     fn request_all(self: &Rc<Self>, op: Op, targets: Vec<Target>) {
+        if targets.iter().any(|t| self.read_only(&t.folder)) {
+            return;
+        }
         let this = self.clone();
         glib::spawn_future_local(async move {
             match op {
@@ -2579,7 +2766,14 @@ impl Window {
                     _ => "Move messages to",
                 };
                 let Some((dest_account, full_name, path)) = self.pick_destination(title, choices, &t.account).await else { return };
+                if Rc::ptr_eq(&dest_account, &t.account) && self.uses_labels(&t) {
+                    self.label_transfer(&t, Action::Move(full_name), &format!("moved to {path}")).await;
+                    return;
+                }
                 self.transfer(&t, &dest_account, &full_name, &format!("moved to {path}")).await;
+            }
+            Op::Archive if self.uses_labels(&t) => {
+                self.label_transfer(&t, Action::Archive, "archived").await;
             }
             Op::Archive => {
                 let archive = t.account.eng.special().as_ref().and_then(|s| s.archive.clone());
@@ -2606,10 +2800,18 @@ impl Window {
                 if Settings::get().read_on_junk {
                     self.mark_read_moving(&t);
                 }
+                if self.uses_labels(&t) {
+                    self.label_transfer(&t, Action::Move(junk), "marked as junk").await;
+                    return;
+                }
                 self.transfer(&t, &t.account, &junk, "marked as junk").await;
             }
             Op::NotJunk => {
                 mark_junk(&t, false);
+                if self.uses_labels(&t) {
+                    self.label_transfer(&t, Action::Move("INBOX".to_string()), "moved to Inbox").await;
+                    return;
+                }
                 self.transfer(&t, &t.account, "INBOX", "moved to Inbox").await;
             }
             Op::Restore => {
@@ -2645,6 +2847,10 @@ impl Window {
                         if Settings::get().read_on_delete {
                             self.mark_read_moving(&t);
                         }
+                        if self.uses_labels(&t) {
+                            self.label_transfer(&t, Action::Move(trash), "moved to Trash").await;
+                            return;
+                        }
                         self.transfer(&t, &t.account, &trash, "moved to Trash").await;
                     }
                     trash => {
@@ -2662,6 +2868,10 @@ impl Window {
                 }
                 if Settings::get().read_on_delete {
                     self.mark_read_moving(&t);
+                }
+                if self.uses_labels(&t) {
+                    self.label_transfer(&t, Action::Move(trash), "moved to Trash").await;
+                    return;
                 }
                 self.transfer(&t, &t.account, &trash, "moved to Trash").await;
             }
@@ -2780,6 +2990,10 @@ impl Window {
     /// Takes the target out of the list and queues its move to `dest` in
     /// the same account. Opens the next message if the shown one moved.
     fn enqueue(self: &Rc<Self>, t: &Target, dest: &str, permanent: bool) -> Rc<Job> {
+        self.enqueue_as(t, dest, permanent, false, UndoKind::Back)
+    }
+
+    fn enqueue_as(self: &Rc<Self>, t: &Target, dest: &str, permanent: bool, copy: bool, undo: UndoKind) -> Rc<Job> {
         let unread = self.unread_before.take();
         let shown = self.shows_any(t);
         let neighbor = if shown && !self.showing_results() { self.list.neighbor(&t.folder, &t.uids) } else { None };
@@ -2797,6 +3011,8 @@ impl Window {
             dest: dest.to_string(),
             permanent,
             unread,
+            copy,
+            undo,
             state: RefCell::new(JobState::Waiting),
         });
         self.queue.borrow_mut().push(job.clone());
@@ -2851,7 +3067,7 @@ impl Window {
         let Some(first) = mine.next() else { return Vec::new() };
         let mut batch = vec![first.clone()];
         for j in mine {
-            if j.folder != first.folder || j.dest != first.dest || j.permanent != first.permanent {
+            if j.folder != first.folder || j.dest != first.dest || j.permanent != first.permanent || j.copy != first.copy {
                 break;
             }
             batch.push(j.clone());
@@ -2866,7 +3082,7 @@ impl Window {
     async fn run_jobs(self: &Rc<Self>, account: &Rc<AccountCtl>, batch: &[Rc<Job>]) {
         let first = &batch[0];
         let uids: Vec<String> = batch.iter().flat_map(|j| j.uids.iter().cloned()).collect();
-        match self.move_on_server(&first.folder, &uids, account, &first.dest).await {
+        match self.move_on_server(&first.folder, &uids, account, &first.dest, !first.copy).await {
             Ok((dest_folder, new_uids)) => {
                 let mut rest = new_uids.as_slice();
                 for j in batch {
@@ -2988,7 +3204,7 @@ impl Window {
         if shown {
             self.cancel_read_timer();
         }
-        match self.move_on_server(&t.folder, &t.uids, dest_account, dest).await {
+        match self.move_on_server(&t.folder, &t.uids, dest_account, dest, true).await {
             Ok((dest_folder, new_uids)) => {
                 self.search.remove(&t.folder, &t.uids);
                 if shown {
@@ -3013,6 +3229,7 @@ impl Window {
         uids: &[String],
         dest_account: &Rc<AccountCtl>,
         dest: &str,
+        delete: bool,
     ) -> Result<(camel::Folder, Vec<Option<String>>), String> {
         let store = self.engine.store_for(&dest_account.eng).map_err(|e| e.message().to_string())?;
         let dest_folder = self
@@ -3025,7 +3242,7 @@ impl Window {
         let before: HashSet<String> = dest_folder.uids().iter().map(|u| u.to_string()).collect();
         let keys: Vec<MessageKey> = uids.iter().filter_map(|u| message_key(folder, u)).collect();
         let (src, to, list) = (folder.clone(), dest_folder.clone(), uids.to_vec());
-        let mut new_uids = gio::spawn_blocking(move || src.transfer_messages_to_sync(&list, &to, true, None::<&gio::Cancellable>))
+        let mut new_uids = gio::spawn_blocking(move || src.transfer_messages_to_sync(&list, &to, delete, None::<&gio::Cancellable>))
             .await
             .unwrap_or_else(|_| Err(glib::Error::new(gio::IOErrorEnum::Failed, "Transfer failed")))
             .map_err(|e| e.message().to_string())?;
@@ -3169,8 +3386,45 @@ impl Window {
             // The batch's first message, back where it was, is opened again.
             let mut reopen: Option<(camel::Folder, String)> = None;
             for u in batch.moves.into_iter().rev() {
-                let (from, uids, to, unread) = match u {
-                    Undo::Done { from, uids, to, unread } => (from, uids, to, unread),
+                if let Undo::Queued(job) = &u
+                    && let UndoKind::CopyFrom(back) = &job.undo
+                {
+                    while matches!(*job.state.borrow(), JobState::Running) {
+                        glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                    }
+                    if !matches!(*job.state.borrow(), JobState::Moved(..) | JobState::Lost) {
+                        reopen = job.uids.first().map(|u| (job.folder.clone(), u.clone()));
+                        continue;
+                    }
+                    let (Some(dest), Ok(store)) = (job.folder.full_name(), this.engine.store_for(&job.account.eng)) else { continue };
+                    let mut by_folder: Vec<(String, Vec<String>)> = Vec::new();
+                    for (f, uid) in back {
+                        match by_folder.iter_mut().find(|(g, _)| g == f) {
+                            Some((_, list)) => list.push(uid.clone()),
+                            None => by_folder.push((f.clone(), vec![uid.clone()])),
+                        }
+                    }
+                    for (f, uids) in by_folder {
+                        let src = match this.session.folder_future(&store, &f).await {
+                            Ok(src) => src,
+                            Err(e) => {
+                                this.toast(&format!("Cannot undo: {}", e.message()), false);
+                                return;
+                            }
+                        };
+                        match this.move_on_server(&src, &uids, &job.account, &dest, false).await {
+                            Ok((_, new)) => reopen = new.into_iter().next().flatten().map(|u| (job.folder.clone(), u)),
+                            Err(e) => {
+                                this.toast(&format!("Cannot undo: {e}"), false);
+                                return;
+                            }
+                        }
+                    }
+                    this.refresh_count(&job.account, &job.folder);
+                    continue;
+                }
+                let (from, uids, to, unread, how) = match u {
+                    Undo::Done { from, uids, to, unread } => (from, uids, to, unread, UndoKind::Back),
                     Undo::Queued(job) => {
                         while matches!(*job.state.borrow(), JobState::Running) {
                             glib::timeout_future(std::time::Duration::from_millis(100)).await;
@@ -3187,20 +3441,27 @@ impl Window {
                             .filter(|(old, _)| job.unread.contains(old))
                             .map(|(_, new)| new.clone())
                             .collect();
-                        (from.clone(), uids.clone(), job.folder.clone(), unread)
+                        (from.clone(), uids.clone(), job.folder.clone(), unread, job.undo.clone())
                     }
                 };
                 let (Some(ctl), Some(dest)) = (this.account_of(&to), to.full_name()) else { continue };
                 // Unread again before moving back; the flag travels along.
                 mark_unread(&from, &unread);
-                let back = match this.move_on_server(&from, &uids, &ctl, &dest).await {
+                let (dest, delete) = match &how {
+                    UndoKind::Back | UndoKind::CopyFrom(_) => (dest.to_string(), true),
+                    UndoKind::CopyBack => (dest.to_string(), false),
+                    UndoKind::MoveTo(f) => (f.clone(), true),
+                };
+                let back = match this.move_on_server(&from, &uids, &ctl, &dest, delete).await {
                     Ok((_, back)) => back,
                     Err(e) => {
                         this.toast(&format!("Cannot undo: {e}"), false);
                         return;
                     }
                 };
-                reopen = back.into_iter().next().flatten().map(|u| (to.clone(), u));
+                if !matches!(how, UndoKind::MoveTo(_)) {
+                    reopen = back.into_iter().next().flatten().map(|u| (to.clone(), u));
+                }
                 for f in [&from, &to] {
                     if let Some(ctl) = this.account_of(f) {
                         this.refresh_count(&ctl, f);
@@ -3234,6 +3495,11 @@ fn mark_unread(folder: &camel::Folder, uids: &[String]) {
 type MessageKey = (String, i64, String);
 type SearchTargets<F> = Vec<(Rc<AccountCtl>, Vec<(F, Option<String>)>)>;
 
+/// Gmail's "[Gmail]" (or "[Google Mail]") or a folder in it.
+fn gmail_container(full_name: &str) -> bool {
+    salutations_core::within(full_name, "[Gmail]") || salutations_core::within(full_name, "[Google Mail]")
+}
+
 /// A folder inside Gmail's "[Gmail]" with no role: Starred, Important, or
 /// All Mail, which show messages kept in other folders too.
 fn gmail_view(full_name: &str, special: &SpecialFolders) -> bool {
@@ -3266,6 +3532,15 @@ fn search_expression(query: &str, body: bool) -> String {
 }
 
 /// Whether `folder` is its account's Trash or Junk.
+impl Window {
+    /// Messages in Fastmail's Scheduled are waiting to be sent: nothing
+    /// changes them here.
+    fn read_only(&self, folder: &camel::Folder) -> bool {
+        let Some(name) = folder.full_name() else { return false };
+        self.account_of(folder).is_some_and(|c| c.account.read_only_folder(&name))
+    }
+}
+
 fn folder_place(ctl: &AccountCtl, folder: &camel::Folder) -> Place {
     let name = folder.full_name().map(|n| n.to_string());
     let special = ctl.eng.special();
@@ -3287,6 +3562,13 @@ fn all_folder_choices(accounts: &[Rc<AccountCtl>], exclude: Option<(&AccountCtl,
             _ => Vec::new(),
         };
         let mut choices = folder_choices(ctl, &skip, true);
+        choices.retain(|c| !ctl.account.read_only_folder(&c.full_name));
+        // Labels are not places to put a message.
+        let layout = ctl.eng.layout();
+        if layout.model.labels() {
+            let special = ctl.eng.special().unwrap_or_default();
+            choices.retain(|c| layout.is_place(&c.full_name, &special));
+        }
         if accounts.len() > 1 {
             out.push(FolderChoice {
                 account: ctl.account.uid.clone(),
@@ -3312,6 +3594,11 @@ fn folder_paths(ctl: &AccountCtl) -> Vec<(String, String)> {
     fn flatten(store: &gio::ListStore, prefix: &str, out: &mut Vec<(String, String)>) {
         for i in 0..store.n_items() {
             let Some(o) = store.item(i).and_downcast::<FolderObject>() else { continue };
+            // Gmail's label group exists only in the folder pane.
+            if o.full_name() == labels::LABELS_GROUP {
+                flatten(o.children(), prefix, out);
+                continue;
+            }
             let path = if prefix.is_empty() { o.title() } else { format!("{prefix} / {}", o.title()) };
             out.push((o.full_name(), path.clone()));
             flatten(o.children(), &path, out);
@@ -3362,6 +3649,13 @@ fn folder_choices(ctl: &AccountCtl, exclude: &[&str], shown_only: bool) -> Vec<F
         for i in 0..store.n_items() {
             let Some(o) = store.item(i).and_downcast::<FolderObject>() else { continue };
             if shown_only && o.hidden() {
+                continue;
+            }
+            if o.full_name() == labels::LABELS_GROUP {
+                walk(o.children(), prefix, depth, exclude, shown_only, out);
+                continue;
+            }
+            if o.full_name() == crate::folder_object::ALL_MAIL_ROW {
                 continue;
             }
             let path = if prefix.is_empty() { o.title() } else { format!("{prefix} / {}", o.title()) };

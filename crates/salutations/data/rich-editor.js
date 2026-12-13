@@ -38,8 +38,10 @@
         const size = !r || (r > 0.9 && r < 1.15) ? 'normal' : r <= 0.9 ? 'small' : r < 1.7 ? 'large' : 'huge';
         const color = v('foreColor');
         const auto = color === getComputedStyle(body).color;
+        // WebKit reports the nearest background, the page's own included.
         let highlight = v('backColor');
-        if (/rgba\(\s*0,\s*0,\s*0,\s*0\s*\)|transparent/.test(highlight)) highlight = '';
+        const page = [body, document.documentElement].map((e) => getComputedStyle(e).backgroundColor);
+        if (/rgba\(\s*0,\s*0,\s*0,\s*0\s*\)|transparent/.test(highlight) || page.includes(highlight)) highlight = '';
         return {
             t: 'state',
             bold: q('bold'), italic: q('italic'), underline: q('underline'), strike: q('strikeThrough'),
@@ -247,6 +249,15 @@
         return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
     }
 
+    const INKS = ['rgb(0, 0, 0)', 'rgb(255, 255, 255)'];
+    function ink(css) {
+        const probe = document.createElement('span');
+        probe.style.color = css;
+        const [r, g, b] = (probe.style.color.match(/\d+/g) || [255, 255, 255]).map(Number);
+        const lin = (x) => { x /= 255; return x <= 0.04045 ? x / 12.92 : Math.pow((x + 0.055) / 1.055, 2.4); };
+        return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b) > 0.4 ? '#000000' : '#ffffff';
+    }
+
     function run(f) {
         body.focus();
         f();
@@ -262,7 +273,15 @@
         exec: (cmd, value) => run(() => document.execCommand(cmd, false, value)),
         size: (key) => run(() => setSize(key)),
         color: (c) => run(() => document.execCommand('foreColor', false, c || 'inherit')),
-        highlight: (c) => run(() => document.execCommand('hiliteColor', false, c || 'transparent')),
+        highlight: (c) => run(() => {
+            const auto = v('foreColor') === getComputedStyle(body).color;
+            const before = v('foreColor');
+            document.execCommand('hiliteColor', false, c || 'transparent');
+            // Highlighted text gets a colour that reads on the highlight,
+            // as the recipient sees it, whatever the editor's theme.
+            if (c && auto) document.execCommand('foreColor', false, ink(c));
+            else if (!c && INKS.includes(before)) document.execCommand('foreColor', false, 'inherit');
+        }),
         list: (kind) => run(() => document.execCommand(kind === 'number' ? 'insertOrderedList' : 'insertUnorderedList')),
         link: (url, text) => run(() => {
             const sel = window.getSelection();

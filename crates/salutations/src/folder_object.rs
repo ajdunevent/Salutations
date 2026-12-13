@@ -2,6 +2,10 @@ use std::cell::{Cell, OnceCell, RefCell};
 
 use gtk::{gio, glib, prelude::*, subclass::prelude::*};
 
+/// Fastmail's All Mail in the folder pane, made of the folders that
+/// hold its messages; it exists only there.
+pub const ALL_MAIL_ROW: &str = "\u{1}all-mail";
+
 /// Sync state shown by an account row's button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, glib::Enum)]
 #[enum_type(name = "SalutationsSyncState")]
@@ -46,6 +50,9 @@ mod imp {
         /// The Unified Inbox row.
         #[property(get, set)]
         pub unified: Cell<bool>,
+        /// Holds messages: not a \Noselect placeholder.
+        #[property(get, set)]
+        pub selectable: Cell<bool>,
         pub children: OnceCell<gio::ListStore>,
     }
 
@@ -81,6 +88,7 @@ impl FolderObject {
             .property("account-uid", account_uid)
             .property("full-name", node.full_name.as_str())
             .property("hidden", !salutations_core::hidden::shown(node))
+            .property("selectable", !node.flags.contains(salutations_core::camel::FolderInfoFlags::NOSELECT))
             .build();
         for child in &node.children {
             obj.children().append(&FolderObject::folder(account_uid, child));

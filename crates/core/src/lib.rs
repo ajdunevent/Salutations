@@ -15,6 +15,7 @@ pub mod engine;
 mod gmail_names;
 pub mod hidden;
 pub mod ipc;
+pub mod labels;
 pub mod links;
 pub mod mailto;
 pub mod offline;

@@ -11,6 +11,7 @@ mod fit_stack;
 mod folder_pane;
 mod inline_image;
 mod label_bar;
+mod labels;
 mod manage;
 mod markdown_marks;
 mod message_list;
@@ -20,6 +21,8 @@ mod mail;
 mod online_accounts;
 mod preferences;
 mod people;
+mod pill_flow;
+mod pill_line;
 mod pull_refresh;
 mod remote;
 mod rich_editor;
@@ -226,6 +229,7 @@ fn shortcuts_dialog(parent: Option<&gtk::Window>) {
         ("First / last message in thread", "Left Right"),
         ("Toggle read", "m"),
         ("Archive", "a"),
+        ("Change labels", "l"),
         ("Move to Trash", "Delete"),
         ("Delete permanently", "<Shift>Delete"),
         ("Undo move, archive, or delete", "<Control>z"),

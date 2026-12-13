@@ -52,6 +52,8 @@ pub struct RowData {
     /// show, which needs every message of theirs in the thread verified
     /// for that domain.
     pub logos: Vec<Option<String>>,
+    /// Titles of the user's labels on the message or thread.
+    pub labels: Vec<String>,
 }
 
 mod imp {

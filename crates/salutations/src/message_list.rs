@@ -42,6 +42,10 @@ struct Msg {
     important: bool,
     forwarded: bool,
     verified: Option<Option<String>>,
+    /// The summary's hash of the Message-ID; 0 without one.
+    hash: u64,
+    /// The user's labels on the message: full name and title.
+    labels: Vec<(String, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,12 +131,20 @@ pub struct MessageList {
     /// Messages left out of the list: those whose move is waiting for the
     /// server.
     hidden: RefCell<Option<HiddenFilter>>,
-    filter: Cell<Filter>,
+    filter: RefCell<Filter>,
+    /// A message's user labels in a label account, as (full name, title).
+    label_lookup: RefCell<Option<LabelLookup>>,
+    /// Several sources may hold copies of one message, listed once.
+    merge: Cell<bool>,
+    /// The user labels on the listed messages before the label filter.
+    present: RefCell<Vec<(String, String)>>,
     /// A row's quick action: the action, the row's messages, and whether
     /// they are a whole thread.
     on_quick: RefCell<Option<QuickHandler>>,
     /// The open folder is the archive, where Archive is not offered.
     in_archive: Cell<bool>,
+    /// The open folder's messages are not to be changed: no quick actions.
+    read_only: Cell<bool>,
     /// Messages that matched the filter since it was chosen. They stay
     /// listed after no longer matching, so reading a message in Unread
     /// does not take it out from under the user.
@@ -140,6 +152,7 @@ pub struct MessageList {
 }
 
 type HiddenFilter = Rc<dyn Fn(&camel::Folder, &str) -> bool>;
+type LabelLookup = Rc<dyn Fn(&camel::Folder, u64) -> Vec<(String, String)>>;
 type QuickHandler = Rc<dyn Fn(Quick, camel::Folder, Vec<String>, bool)>;
 
 pub fn parse_from(raw: &str) -> Person {
@@ -155,32 +168,28 @@ pub fn parse_from(raw: &str) -> Person {
     Person { name: raw.to_string(), email: String::new() }
 }
 
-/// Which messages the list shows; back to All when the folder changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Filter {
-    All,
-    Unread,
-    Starred,
-    Attachments,
+/// Which messages the list shows: each layer that is on narrows it.
+/// Cleared when the folder changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Filter {
+    pub unread: bool,
+    pub starred: bool,
+    pub attachments: bool,
+    /// Label folders by full name: a message passes with all of them.
+    pub labels: Vec<String>,
 }
 
 impl Filter {
-    pub fn from_name(name: &str) -> Self {
-        match name {
-            "unread" => Filter::Unread,
-            "starred" => Filter::Starred,
-            "attachments" => Filter::Attachments,
-            _ => Filter::All,
-        }
+    pub fn active(&self) -> bool {
+        self.unread || self.starred || self.attachments || !self.labels.is_empty()
     }
 
-    fn matches(self, flags: u32) -> bool {
-        match self {
-            Filter::All => true,
-            Filter::Unread => flags & SEEN == 0,
-            Filter::Starred => flags & FLAGGED != 0,
-            Filter::Attachments => flags & ATTACHMENTS != 0,
+    fn matches(&self, m: &Msg) -> bool {
+        let flags = m.flags;
+        if (self.unread && flags & SEEN != 0) || (self.starred && flags & FLAGGED == 0) || (self.attachments && flags & ATTACHMENTS == 0) {
+            return false;
         }
+        self.labels.iter().all(|l| m.labels.iter().any(|(f, _)| f == l))
     }
 }
 
@@ -243,6 +252,8 @@ fn msg_from_info(info: &camel::MessageInfo) -> Option<Msg> {
             let email = parse_from(&info.from().unwrap_or_default()).email;
             salutations_core::verify::parse(&h).verified_domain(&email)
         }),
+        hash: info.message_id(),
+        labels: Vec::new(),
     })
 }
 
@@ -283,9 +294,13 @@ impl MessageList {
             on_drag: RefCell::new(None),
             notes: RefCell::new(HashMap::new()),
             hidden: RefCell::new(None),
-            filter: Cell::new(Filter::All),
+            filter: RefCell::new(Filter::default()),
+            label_lookup: RefCell::new(None),
+            merge: Cell::new(false),
+            present: RefCell::new(Vec::new()),
             on_quick: RefCell::new(None),
             in_archive: Cell::new(false),
+            read_only: Cell::new(false),
             kept: RefCell::new(HashSet::new()),
         });
         this.view.set_factory(Some(&this.factory()));
@@ -372,6 +387,10 @@ impl MessageList {
         self.in_archive.set(on);
     }
 
+    pub fn set_read_only(&self, on: bool) {
+        self.read_only.set(on);
+    }
+
     fn quick(&self, row: &MessageObject, action: Quick) {
         let d = row.data();
         let (uids, thread) = match &d.uid {
@@ -387,16 +406,29 @@ impl MessageList {
     }
 
     pub fn filter(&self) -> Filter {
-        self.filter.get()
+        self.filter.borrow().clone()
     }
 
     pub fn set_filter(&self, filter: Filter) {
-        if self.filter.replace(filter) == filter {
+        if *self.filter.borrow() == filter {
             return;
         }
+        *self.filter.borrow_mut() = filter;
         self.kept.borrow_mut().clear();
         self.reload(self.selected_uid());
         self.reveal_selected();
+    }
+
+    /// Reads each message's user labels with `f`; without it, messages
+    /// have none.
+    pub fn set_label_lookup(&self, f: impl Fn(&camel::Folder, u64) -> Vec<(String, String)> + 'static) {
+        *self.label_lookup.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// The user labels on the listed messages, by title, ignoring the
+    /// label filter.
+    pub fn labels_present(&self) -> Vec<(String, String)> {
+        self.present.borrow().clone()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -986,12 +1018,34 @@ impl MessageList {
         self.set_sources(sources);
     }
 
-    pub fn set_sources(&self, sources: Vec<Source>) {
+    /// Lists `sources` with `filter`; a message held by several of them
+    /// is listed once when `merge`.
+    pub fn set_sources_filtered(&self, sources: Vec<Source>, merge: bool, filter: Filter) {
+        self.merge.set(merge);
         {
             let mut st = self.state.borrow_mut();
             st.sources = sources;
             self.verified_cache.borrow_mut().clear();
-            self.filter.set(Filter::All);
+            *self.filter.borrow_mut() = filter;
+            self.kept.borrow_mut().clear();
+            st.expanded = None;
+            st.last = None;
+        }
+        self.checked.borrow_mut().clear();
+        if self.select_mode.get() {
+            self.request_mode(false);
+        }
+        self.reload(None);
+        self.emit_open(None);
+    }
+
+    pub fn set_sources(&self, sources: Vec<Source>) {
+        self.merge.set(false);
+        {
+            let mut st = self.state.borrow_mut();
+            st.sources = sources;
+            self.verified_cache.borrow_mut().clear();
+            *self.filter.borrow_mut() = Filter::default();
             self.kept.borrow_mut().clear();
             st.expanded = None;
             st.last = None;
@@ -1149,6 +1203,7 @@ impl MessageList {
         let sources = st.sources.clone();
         let (newest_first, threaded) = (st.newest_first, st.threaded);
         let hidden = self.hidden.borrow().clone();
+        let lookup = self.label_lookup.borrow().clone();
         let n = sources.len();
         let mut threads: Vec<Thread> = Vec::new();
         for (src, source) in sources.iter().enumerate() {
@@ -1157,6 +1212,9 @@ impl MessageList {
             let tag = |mut m: Msg| {
                 m.src = src;
                 m.uid = make_key(n, src, &m.raw);
+                if let Some(l) = &lookup {
+                    m.labels = l(folder, m.hash);
+                }
                 m
             };
             if threaded {
@@ -1179,14 +1237,34 @@ impl MessageList {
                 );
             }
         }
+        // Copies of one message in several sources are listed once.
+        if self.merge.get() && n > 1 {
+            let mut seen = HashSet::new();
+            for t in threads.iter_mut() {
+                t.msgs.retain(|m| m.hash == 0 || seen.insert(m.hash));
+            }
+            threads.retain(|t| !t.msgs.is_empty());
+        }
+        {
+            let mut present: Vec<(String, String)> = Vec::new();
+            for m in threads.iter().flat_map(|t| &t.msgs) {
+                for l in &m.labels {
+                    if !present.contains(l) {
+                        present.push(l.clone());
+                    }
+                }
+            }
+            present.sort_by_key(|(f, t)| salutations_core::labels::order_key(f, t));
+            *self.present.borrow_mut() = present;
+        }
         // A thread is listed whole when any of its messages passes.
-        let filter = self.filter.get();
-        if filter != Filter::All {
+        let filter = self.filter.borrow().clone();
+        if filter.active() {
             let mut kept = self.kept.borrow_mut();
             threads.retain(|t| {
-                let hit = t.msgs.iter().any(|m| filter.matches(m.flags) || kept.contains(&m.uid));
+                let hit = t.msgs.iter().any(|m| filter.matches(m) || kept.contains(&m.uid));
                 if hit {
-                    kept.extend(t.msgs.iter().filter(|m| filter.matches(m.flags)).map(|m| m.uid.clone()));
+                    kept.extend(t.msgs.iter().filter(|m| filter.matches(m)).map(|m| m.uid.clone()));
                 }
                 hit
             });
@@ -1206,17 +1284,40 @@ impl MessageList {
 
     fn build_rows(&self) -> Vec<MessageObject> {
         let st = self.state.borrow();
+        // Labels the filter asks for are on every row, so rows leave them out.
+        let filtered = self.filter.borrow().labels.clone();
         let mut rows = Vec::new();
         for t in &st.threads {
             let source = &st.sources[t.src];
             let label = source.label.as_deref();
+            let pills = |msgs: &[&Msg]| -> Vec<String> {
+                let mut out: Vec<(String, String)> = Vec::new();
+                for m in msgs {
+                    for (f, title) in &m.labels {
+                        if !filtered.contains(f) && !out.iter().any(|(_, t)| t == title) {
+                            out.push((f.clone(), title.clone()));
+                        }
+                    }
+                }
+                out.sort_by_key(|(f, t)| salutations_core::labels::order_key(f, t));
+                out.into_iter().map(|(_, t)| t).collect()
+            };
+            let with = |row: MessageObject, labels: Vec<String>| {
+                if labels.is_empty() {
+                    return row;
+                }
+                let mut d = row.data().clone();
+                d.labels = labels;
+                MessageObject::new(d, row.unread(), row.starred()).responded(row.answered(), row.forwarded())
+            };
             if t.msgs.len() == 1 {
-                rows.push(single_row(&t.msgs[0], RowKind::Single, &t.key, label));
+                rows.push(with(single_row(&t.msgs[0], RowKind::Single, &t.key, label), pills(&[&t.msgs[0]])));
                 continue;
             }
-            rows.push(summary_row(t, st.newest_first, source.own.as_deref(), label));
+            let all: Vec<&Msg> = t.msgs.iter().collect();
+            rows.push(with(summary_row(t, st.newest_first, source.own.as_deref(), label), pills(&all)));
             if st.expanded.as_deref() == Some(t.key.as_str()) {
-                rows.extend(t.msgs.iter().map(|m| single_row(m, RowKind::Child, &t.key, label)));
+                rows.extend(t.msgs.iter().map(|m| with(single_row(m, RowKind::Child, &t.key, label), pills(&[m]))));
             }
         }
         rows
@@ -1643,7 +1744,7 @@ fn quick_actions(list: std::rc::Weak<MessageList>, item: &gtk::ListItem, holder:
         let (Some(this), Some(item)) = (list.upgrade(), item.upgrade()) else { return };
         let Some(row) = item.item().and_downcast::<MessageObject>() else { return };
         let Some(holder) = h.upgrade() else { return };
-        if touch || this.select_mode.get() {
+        if touch || this.select_mode.get() || this.read_only.get() {
             b.set_visible(false);
             holder.set_covered(None);
             return;
@@ -1758,6 +1859,7 @@ fn single_row(m: &Msg, kind: RowKind, thread: &str, account: Option<&str>) -> Me
             account: account.map(str::to_string),
             verified: m.verified.clone(),
             logos: Vec::new(),
+            labels: Vec::new(),
         },
         m.flags & SEEN == 0,
         m.flags & FLAGGED != 0,
@@ -1818,6 +1920,7 @@ fn summary_row(t: &Thread, newest_first: bool, own: Option<&str>, account: Optio
             account: account.map(str::to_string),
             verified: None,
             logos,
+            labels: Vec::new(),
         },
         t.msgs.iter().any(|m| m.flags & SEEN == 0),
         t.msgs.iter().any(|m| m.flags & FLAGGED != 0),
@@ -2011,7 +2114,6 @@ pub fn row_widget(row: &MessageObject) -> gtk::Widget {
     if d.important {
         let i = gtk::Image::from_icon_name("salutations-important-symbolic");
         i.set_tooltip_text(Some("High importance"));
-        i.add_css_class("important");
         when.append(&i);
     }
     col.append(&line(&sender, Some(when.upcast_ref())));
@@ -2019,13 +2121,18 @@ pub fn row_widget(row: &MessageObject) -> gtk::Widget {
     if d.kind != RowKind::Child {
         let subject = gtk::Label::new(Some(if d.subject.is_empty() { "(No subject)" } else { &d.subject }));
         subject.add_css_class("subject");
-        let badge = (d.kind == RowKind::Summary).then(|| {
-            let b = gtk::Label::new(Some(&d.count.to_string()));
-            b.add_css_class("thread-count");
-            b.set_valign(gtk::Align::Center);
-            b.upcast::<gtk::Widget>()
-        });
-        col.append(&line(&subject, badge.as_ref()));
+        subject.set_xalign(0.0);
+        subject.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        subject.set_hexpand(true);
+        let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        b.append(&subject);
+        if d.kind == RowKind::Summary {
+            let badge = gtk::Label::new(Some(&d.count.to_string()));
+            badge.add_css_class("thread-count");
+            badge.set_valign(gtk::Align::Center);
+            b.append(&badge);
+        }
+        col.append(&b);
     }
 
     let preview = gtk::Label::new(Some(&d.preview));
@@ -2049,7 +2156,14 @@ pub fn row_widget(row: &MessageObject) -> gtk::Widget {
     icons.append(&star);
     icons.add_css_class("dimmed");
     icons.add_css_class("row-icons");
-    col.append(&line(&preview, Some(icons.upcast_ref())));
+    preview.set_xalign(0.0);
+    preview.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    let preview_line = crate::pill_line::PillLine::new(&preview, crate::pill_line::pills(&d.labels).as_ref(), PREVIEW_KEEP);
+    preview_line.set_hexpand(true);
+    let bottom = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    bottom.append(&preview_line);
+    bottom.append(&icons);
+    col.append(&bottom);
     if let Some(loc) = &d.location {
         let l = gtk::Label::builder()
             .label(loc)
@@ -2066,6 +2180,9 @@ pub fn row_widget(row: &MessageObject) -> gtk::Widget {
     set_unread_class(&w, row.unread());
     w
 }
+
+/// How far a row's preview shortens before its label pills give way.
+const PREVIEW_KEEP: i32 = 72;
 
 pub fn set_unread_class(w: &gtk::Widget, unread: bool) {
     if unread {

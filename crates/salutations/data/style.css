@@ -76,11 +76,6 @@ button.compose-float { min-width: 56px; min-height: 56px; box-shadow: 0 1px 3px 
 button.compose-float image { -gtk-icon-size: 22px; }
 .with-float listview { padding-bottom: 88px; }
 
-/* High importance, in the list and the message header. */
-image.important {
-  color: var(--error-color);
-}
-
 /* The composer's toolbar between the fields and the text. */
 .compose-tools {
   padding: 6px;
@@ -147,19 +142,6 @@ button.delete-permanently {
 entry.compose-entry:focus-within { outline-color: transparent; }
 .compose-field:focus-within { background: alpha(var(--accent-bg-color), 0.08); }
 
-/* The compact header's attachment count, over the paperclip's corner. */
-.compact-attach { padding: 4px 6px 0 0; }
-.attach-count {
-  min-width: 14px;
-  padding: 0 3px;
-  margin: -4px -6px 0 0;
-  border-radius: 999px;
-  font-size: 0.7em;
-  font-weight: bold;
-  background: var(--accent-bg-color);
-  color: var(--accent-fg-color);
-}
-
 /* People in the headers open the contact menu; plain text until hovered. */
 .viewer-headers link { color: inherit; text-decoration-line: none; }
 .viewer-headers link:hover { text-decoration-line: underline; }
@@ -167,3 +149,16 @@ entry.compose-entry:focus-within { outline-color: transparent; }
 .filter-on { color: var(--accent-color); }
 
 .quick-actions button { min-width: 26px; min-height: 26px; padding: 0; }
+
+/* Label pills. */
+.label-pill {
+  padding: 1px 8px;
+  border-radius: 9999px;
+  background: alpha(currentColor, 0.1);
+  font-weight: normal;
+}
+.message-row .label-pill { padding: 0 6px; color: var(--window-fg-color); }
+.compact-pill { padding: 2px 10px; min-height: 0; }
+.compact-pill:checked { background-color: var(--accent-bg-color); color: var(--accent-fg-color); }
+menubutton.pill-more > button { padding: 2px 8px; min-height: 0; border-radius: 9999px; }
+.label-bar { padding: 6px; }

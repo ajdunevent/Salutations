@@ -160,6 +160,9 @@ pub struct Viewer {
     attachments_box: gtk::Box,
     /// "You replied to this message on …" and the like, under the headers.
     responses: gtk::Box,
+    /// The message's labels as chips, under the subject.
+    label_pills: crate::pill_flow::PillFlow,
+    /// A chip's × (Some, the label's full name) or the "+" chip (None).
     tiles: crate::tile_grid::TileGrid,
     show_all: gtk::Button,
     save_all: gtk::Button,
@@ -209,7 +212,7 @@ pub struct Viewer {
     compact_from: gtk::Label,
     compact_date: gtk::Label,
     /// Paperclip with the attachment count; shown when there are any.
-    compact_attach: gtk::Overlay,
+    compact_attach: gtk::Box,
     compact_count: gtk::Label,
     /// Hidden while compact: attachments, key offer, remote content.
     extras: [gtk::Box; 3],
@@ -407,7 +410,6 @@ impl Viewer {
         grid.attach(&date, 2, 3, 1, 1);
         let important = gtk::Image::from_icon_name("salutations-important-symbolic");
         important.set_tooltip_text(Some("High importance"));
-        important.add_css_class("important");
         important.set_halign(gtk::Align::Center);
         important.set_visible(false);
         grid.attach(&important, 3, 3, 1, 1);
@@ -432,6 +434,10 @@ impl Viewer {
         subject_row.append(&subject);
         subject_row.append(&collapse);
         header.append(&subject_row);
+        let label_pills = crate::pill_flow::PillFlow::new(3);
+        label_pills.set_pill_tooltip(Some("Remove label"));
+        label_pills.set_visible(false);
+        header.append(&label_pills);
         header.append(&people);
         let responses = gtk::Box::new(gtk::Orientation::Vertical, 2);
         responses.set_visible(false);
@@ -519,18 +525,10 @@ impl Viewer {
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .css_classes(["heading"])
             .build();
-        let compact_count = gtk::Label::builder()
-            .halign(gtk::Align::End)
-            .valign(gtk::Align::Start)
-            .css_classes(["attach-count"])
-            .build();
-        let compact_attach = gtk::Overlay::builder()
-            .child(&gtk::Image::from_icon_name("mail-attachment-symbolic"))
-            .tooltip_text("Attachments")
-            .visible(false)
-            .build();
-        compact_attach.add_overlay(&compact_count);
-        compact_attach.add_css_class("compact-attach");
+        let compact_count = gtk::Label::builder().css_classes(["caption", "dimmed"]).build();
+        let compact_attach = gtk::Box::builder().spacing(3).valign(gtk::Align::Center).tooltip_text("Attachments").visible(false).build();
+        compact_attach.append(&gtk::Image::from_icon_name("mail-attachment-symbolic"));
+        compact_attach.append(&compact_count);
         let expand = gtk::Image::from_icon_name("pan-down-symbolic");
         let first = gtk::Box::new(gtk::Orientation::Horizontal, 8);
         first.append(&compact_subject);
@@ -636,6 +634,7 @@ impl Viewer {
             important,
             attachments_box,
             responses,
+            label_pills,
             tiles,
             show_all,
             save_all,
@@ -794,6 +793,24 @@ impl Viewer {
         self.responses.set_visible(!lines.is_empty());
     }
 
+    /// Shows the message's labels as pills, which remove them when
+    /// turned off; hidden without any.
+    pub fn set_labels(&self, labels: Option<&[(String, String)]>) {
+        let labels = labels.unwrap_or_default();
+        let pills: Vec<(String, String, bool)> = labels.iter().map(|(f, t)| (f.clone(), t.clone(), true)).collect();
+        self.label_pills.set_pills(&pills);
+        self.label_pills.set_visible(!pills.is_empty());
+    }
+
+    /// Called with a label the user removed from the message.
+    pub fn connect_label(&self, f: impl Fn(String) + 'static) {
+        self.label_pills.connect_toggled(move |full, on| {
+            if !on {
+                f(full.to_string());
+            }
+        });
+    }
+
     /// Called once a message has been rendered in the pane.
     pub fn connect_shown(&self, f: impl Fn(&camel::Folder, &str) + 'static) {
         *self.on_shown.borrow_mut() = Some(Rc::new(f));
@@ -867,6 +884,7 @@ impl Viewer {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
         self.set_responses(&[]);
+        self.set_labels(None);
         self.key_banner.set_visible(false);
         *self.loading.borrow_mut() = Some((folder.clone(), uid.clone()));
         self.widget.set_visible_child_name("loading");

@@ -206,15 +206,13 @@ impl Window {
                 })
                 .collect();
             this.list.set_in_archive(false);
+            this.list.set_read_only(false);
             this.list.set_sources(sources);
-            if let Some(a) = this.window.lookup_action("filter").and_downcast::<gtk::gio::SimpleAction>() {
-                a.set_state(&"all".to_variant());
-            }
             this.update_filter();
             let folders: Vec<camel::Folder> = parts.iter().map(|(_, f, _)| f.clone()).collect();
             this.engine.set_open(&folders);
             let (account, folder) = (parts[0].0.clone(), parts[0].1.clone());
-            *this.open.borrow_mut() = Some(OpenFolder { account, obj: this.unified.clone(), folder, parts, unified: true });
+            *this.open.borrow_mut() = Some(OpenFolder { account, obj: this.unified.clone(), folder, parts, unified: true, labels: false });
             this.report_shown();
             this.update_pause_banner();
             this.update_empty_banner();

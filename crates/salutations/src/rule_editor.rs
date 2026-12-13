@@ -270,8 +270,15 @@ pub async fn edit(parent: &impl IsA<gtk::Widget>, account: &str, folders: &[(Str
     // Sent are no place to file mail.
     let special = salutations_core::SpecialFolders::load(account).unwrap_or_default();
     let skip: Vec<String> = [special.archive, special.junk, special.trash, special.drafts, special.sent].into_iter().flatten().collect();
-    let places: Vec<(String, String)> =
-        folders.iter().filter(|(f, _)| !f.eq_ignore_ascii_case("INBOX") && !skip.contains(f)).cloned().collect();
+    let layout = crate::remote::layout_of(account);
+    let all_special = salutations_core::SpecialFolders::load(account).unwrap_or_default();
+    let places: Vec<(String, String)> = folders
+        .iter()
+        .filter(|(f, _)| !f.eq_ignore_ascii_case("INBOX") && !skip.contains(f))
+        // Labels are not places to file mail in.
+        .filter(|(f, _)| !layout.model.labels() || layout.is_place(f, &all_special))
+        .cloned()
+        .collect();
     let mut labels: Vec<String> = ["Don't change", "Archive", "Junk", "Trash"].map(String::from).to_vec();
     labels.extend(places.iter().map(|(_, p)| p.clone()));
     let file_at = match &rule.file {
@@ -286,12 +293,41 @@ pub async fn edit(parent: &impl IsA<gtk::Widget>, account: &str, folders: &[(Str
         .model(&gtk::StringList::new(&labels.iter().map(String::as_str).collect::<Vec<_>>()))
         .selected(file_at as u32)
         .build();
+    // Labels added; for label accounts.
+    let user_labels: Vec<(String, String)> = layout.labels().map(|f| (f.full_name.clone(), f.title.clone())).collect();
+    let chosen_labels: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(rule.labels.clone()));
+    let add_labels = adw::ActionRow::builder()
+        .title("Add labels")
+        .activatable(true)
+        .visible(layout.model.labels() || !rule.labels.is_empty())
+        .build();
+    add_labels.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+    let labels_text = |chosen: &[String], all: &[(String, String)]| -> String {
+        if chosen.is_empty() {
+            return "None".to_string();
+        }
+        chosen.iter().map(|c| all.iter().find(|(f, _)| f == c).map_or_else(|| format!("{c} (missing)"), |(_, t)| t.clone())).collect::<Vec<_>>().join(", ")
+    };
+    add_labels.set_subtitle(&glib::markup_escape_text(&labels_text(&rule.labels, &user_labels)));
+    {
+        let (chosen, all) = (chosen_labels.clone(), user_labels.clone());
+        add_labels.connect_activated(move |r| {
+            let (chosen, all, row) = (chosen.clone(), all.clone(), r.clone());
+            let Some(root) = r.root() else { return };
+            glib::spawn_future_local(async move {
+                let now = chosen.borrow().clone();
+                let Some(picked) = crate::manage::pick_folders(&root, "Add labels", &all, &now).await else { return };
+                row.set_subtitle(&glib::markup_escape_text(&labels_text(&picked, &all)));
+                *chosen.borrow_mut() = picked;
+            });
+        });
+    }
     let stop = adw::SwitchRow::builder()
         .title("Stop processing more rules")
         .subtitle("Later rules are not tried on messages this rule matches")
         .active(rule.stop)
         .build();
-    for row in [read.upcast_ref::<gtk::Widget>(), star.upcast_ref(), file.upcast_ref(), stop.upcast_ref()] {
+    for row in [read.upcast_ref::<gtk::Widget>(), star.upcast_ref(), add_labels.upcast_ref(), file.upcast_ref(), stop.upcast_ref()] {
         actions.add(row);
     }
     page.add(&actions);
@@ -325,6 +361,7 @@ pub async fn edit(parent: &impl IsA<gtk::Widget>, account: &str, folders: &[(Str
         let (name, rows, matching) = (name.clone(), rows.clone(), matching.clone());
         let (read, star, file, stop) = (read.clone(), star.clone(), file.clone(), stop.clone());
         let scope = scope.clone();
+        let chosen_labels = chosen_labels.clone();
         move || -> Option<Rule> {
             let name = name.text().trim().to_string();
             let live: Vec<Rc<ConditionRow>> = rows.borrow().iter().filter(|r| r.row.parent().is_some()).cloned().collect();
@@ -349,6 +386,7 @@ pub async fn edit(parent: &impl IsA<gtk::Widget>, account: &str, folders: &[(Str
                 read: toggle(read.selected()),
                 star: toggle(star.selected()),
                 file,
+                labels: chosen_labels.borrow().clone(),
                 stop: stop.is_active(),
                 scope: scope.borrow().clone(),
             };
@@ -432,6 +470,10 @@ pub fn summary(rule: &Rule, folders: &[(String, String)]) -> String {
         Some(true) => parts.push("Star".into()),
         Some(false) => parts.push("Unstar".into()),
         None => {}
+    }
+    if !rule.labels.is_empty() {
+        let titles: Vec<String> = rule.labels.iter().map(|l| path_of(l, folders)).collect();
+        parts.push(format!("Add labels {}", titles.join(", ")));
     }
     match &rule.file {
         Some(Filing::Archive) => parts.push("Archive".into()),

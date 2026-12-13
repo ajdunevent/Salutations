@@ -28,6 +28,8 @@ pub(super) struct ActionButtons {
     restore: gtk::Button,
     not_junk: gtk::Button,
     archive: gtk::Button,
+    /// For label accounts.
+    label: gtk::Button,
     junk: gtk::Button,
     read: gtk::Button,
     star: gtk::Button,
@@ -57,6 +59,8 @@ impl ActionButtons {
         let not_junk = button("mail-mark-notjunk-symbolic", "Not junk", "win.not-junk");
         let archive = button("salutations-archive-symbolic", "Archive", "win.archive");
         let move_ = button("salutations-folder-move-symbolic", "Move to folder", "win.move");
+        let label = button("salutations-label-add-symbolic", "Labels", "win.label");
+        label.set_visible(false);
         let junk = button("mail-mark-junk-symbolic", "Mark as junk", "win.junk");
         let read = button("salutations-mark-read-symbolic", "Mark as read", "win.toggle-read");
         let star = button("salutations-non-starred-symbolic", "Star", "win.toggle-star");
@@ -64,6 +68,7 @@ impl ActionButtons {
         let start = OverflowBox::new(vec![
             (restore.clone().upcast(), item("_Restore", "win.restore")),
             (move_.clone().upcast(), item("_Move to folder…", "win.move")),
+            (label.clone().upcast(), item("_Labels…", "win.label")),
             (archive.clone().upcast(), item("_Archive", "win.archive")),
             (not_junk.clone().upcast(), item("_Not junk", "win.not-junk")),
             (junk.clone().upcast(), item("Mark as _junk", "win.junk")),
@@ -81,8 +86,9 @@ impl ActionButtons {
             ("archive", archive.clone().upcast(), "Archive"),
             ("junk", junk.clone().upcast(), "Mark as junk"),
             ("not-junk", not_junk.clone().upcast(), "Not junk"),
+            ("label", label.clone().upcast(), "Labels"),
         ];
-        let this = Self { start, end, trash, trash_menu, delete_permanently, restore, not_junk, archive, junk, read, star, tooltips };
+        let this = Self { start, end, trash, trash_menu, delete_permanently, restore, not_junk, archive, label, junk, read, star, tooltips };
         this.set_place(Place::Ordinary, true);
         this
     }
@@ -129,6 +135,12 @@ impl ActionButtons {
                 None => base.to_string(),
             }));
         }
+    }
+
+    /// Shows the Label button, for messages of label accounts.
+    pub fn set_labels(&self, on: bool) {
+        self.label.set_visible(on);
+        self.start.queue_resize();
     }
 
     pub fn set_visible(&self, on: bool) {

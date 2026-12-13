@@ -107,6 +107,11 @@ pub enum Request {
     /// The waiting draft being sent for an account, or none.
     Outbox(String, Option<String>),
     Toast(String),
+    /// Labels of the account's messages changed.
+    Labels(String),
+    /// The account's label catalog was read; copies known before may be
+    /// missing.
+    LabelsLoaded(String),
 }
 
 /// Connects on the socket the background process handed over.
@@ -173,6 +178,19 @@ impl AccountState {
         self.info.borrow().connected
     }
 
+    /// The account's label folders; a folder account's has none.
+    pub fn layout(&self) -> salutations_core::labels::Layout {
+        self.info.borrow().layout()
+    }
+
+    pub fn label_model(&self) -> salutations_core::labels::LabelModel {
+        salutations_core::labels::LabelModel::from_key(&self.info.borrow().label_model).unwrap_or_default()
+    }
+
+    /// Every label folder has been read since the account started.
+    pub fn labels_ready(&self) -> bool {
+        self.info.borrow().labels_ready
+    }
 }
 
 type Listener = Box<dyn Fn(&Event)>;
@@ -296,6 +314,9 @@ impl Engine {
     }
 
     fn set_accounts(&self, list: Vec<AccountInfo>) {
+        for i in &list {
+            note_info(i);
+        }
         *self.listed.borrow_mut() = list.clone();
         let found = salutations_core::mail_accounts(&self.registry);
         let mut accounts = Vec::new();
@@ -339,6 +360,7 @@ impl Engine {
             }
             "account" => {
                 let Some(info) = data.get::<AccountInfo>() else { return };
+                note_info(&info);
                 let Some(a) = self.account(&info.uid) else { return };
                 let old = a.info.replace(info.clone());
                 note_state(&info.uid, &info.state);
@@ -350,6 +372,12 @@ impl Engine {
                 }
                 if !old.inbox && info.inbox {
                     self.emit(Event::InboxReady(info.uid.clone()));
+                }
+                if old.label_model != info.label_model || old.label_folders != info.label_folders || old.labels_ready != info.labels_ready {
+                    let tree = self.trees.borrow().get(&info.uid).cloned();
+                    if let Some(nodes) = tree {
+                        self.emit(Event::Folders { account: info.uid.clone(), nodes, rebuild: true });
+                    }
                 }
             }
             "folders" => {
@@ -385,6 +413,17 @@ impl Engine {
                 }
             }
             "toast" => self.request(Request::Toast(data.get::<String>().unwrap_or_default())),
+            "labels" => {
+                if let Some((account, list)) = data.get::<(String, Vec<(u64, Vec<(u32, String)>)>)>() {
+                    note_copies(&account, list);
+                    self.request(Request::Labels(account));
+                }
+            }
+            "labels_loaded" => {
+                if let Some(account) = data.get::<String>() {
+                    self.request(Request::LabelsLoaded(account));
+                }
+            }
             "unread" => {
                 if let Some((a, f, n)) = data.get::<(String, String, i32)>() {
                     self.request(Request::Unread(a, f, n));
@@ -504,6 +543,79 @@ thread_local! {
     static NEXT: Cell<u64> = const { Cell::new(1) };
     /// The accounts syncing now, for the folders' calls.
     static SYNCING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    /// Per account, each message's catalogued copies by Message-ID hash, as
+    /// last heard.
+    static COPIES: RefCell<HashMap<String, CopyIndex>> = RefCell::new(HashMap::new());
+}
+
+thread_local! {
+    /// Each account's latest info, for code that has no account state.
+    static INFOS: RefCell<HashMap<String, AccountInfo>> = RefCell::new(HashMap::new());
+}
+
+/// Each message's copies by Message-ID hash: folder index and UID.
+type CopyIndex = HashMap<u64, Vec<(u32, String)>>;
+
+fn note_info(info: &AccountInfo) {
+    INFOS.with_borrow_mut(|m| m.insert(info.uid.clone(), info.clone()));
+}
+
+/// The account's label folders as last heard.
+pub fn layout_of(account: &str) -> salutations_core::labels::Layout {
+    INFOS.with_borrow(|m| m.get(account).map(|i| i.layout()).unwrap_or_default())
+}
+
+fn note_copies(account: &str, list: impl IntoIterator<Item = (u64, Vec<(u32, String)>)>) {
+    COPIES.with_borrow_mut(|c| {
+        let map = c.entry(account.to_string()).or_default();
+        for (hash, copies) in list {
+            if hash == 0 {
+                continue;
+            }
+            if copies.is_empty() {
+                map.remove(&hash);
+            } else {
+                map.insert(hash, copies);
+            }
+        }
+    });
+}
+
+fn note_infos<'a>(account: &str, infos: impl IntoIterator<Item = &'a Info>) {
+    note_copies(account, infos.into_iter().filter(|i| !i.copies.is_empty()).map(|i| (i.message_id, i.copies.clone())));
+}
+
+/// The catalogued folders holding a message of a label account, by index
+/// into its layout, and its UID in each.
+pub fn copies(account: &str, hash: u64) -> Vec<(u32, String)> {
+    if hash == 0 {
+        return Vec::new();
+    }
+    COPIES.with_borrow(|c| c.get(account).and_then(|m| m.get(&hash)).cloned().unwrap_or_default())
+}
+
+/// Asks the background process for these messages' copies again.
+pub async fn refresh_copies(account: &str, hashes: Vec<u64>) {
+    if hashes.is_empty() {
+        return;
+    }
+    if let Ok(v) = call("label_copies", args((account.to_string(), hashes))).await
+        && let Some(list) = v.get::<Vec<(u64, Vec<(u32, String)>)>>()
+    {
+        note_copies(account, list);
+    }
+}
+
+/// Copies (`delete` false) or moves messages between folders of one
+/// account by name; their UIDs at the destination where reported.
+pub async fn transfer(account: &str, from: &str, uids: Vec<String>, to: &str, delete: bool) -> Result<Vec<Option<String>>, glib::Error> {
+    let v = call("transfer", args((account.to_string(), from.to_string(), uids, account.to_string(), to.to_string(), delete))).await?;
+    Ok(v.get::<Vec<String>>().unwrap_or_default().into_iter().map(|u| (!u.is_empty()).then_some(u)).collect())
+}
+
+/// Deletes copies of messages for good, leaving their other copies.
+pub async fn expunge_copies(account: &str, from: &str, uids: Vec<String>) -> Result<(), glib::Error> {
+    call("expunge_copies", args((account.to_string(), from.to_string(), uids))).await.map(|_| ())
 }
 
 fn note_state(uid: &str, state: &str) {
@@ -531,6 +643,7 @@ fn opened(account: &str, name: &str, v: glib::Variant) -> Result<Folder, glib::E
     if let Some(f) = folders().get(&key) {
         return Ok(f.clone());
     }
+    note_infos(account, &infos);
     let summary = Summary { uids: infos.iter().map(|i| i.uid.clone()).collect(), infos: infos.into_iter().map(|i| (i.uid.clone(), i)).collect() };
     let f = Folder(Arc::new(Inner {
         account: key.0.clone(),
@@ -544,6 +657,7 @@ fn opened(account: &str, name: &str, v: glib::Variant) -> Result<Folder, glib::E
 }
 
 fn apply_changes(c: Changes) {
+    note_infos(&c.account, c.added.iter().chain(&c.changed));
     let Some(f) = folders().get(&key_of(&c.account, &c.folder)).cloned() else { return };
     {
         let mut s = f.0.summary.lock().unwrap();

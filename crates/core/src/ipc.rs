@@ -44,6 +44,9 @@ pub struct Info {
     pub message_id: u64,
     /// The headers Camel keeps in the summary; see `summary_headers`.
     pub headers: Vec<(String, String)>,
+    /// In a label account, the catalogued folders holding the message (by
+    /// index into [`AccountInfo::label_folders`]) and its UID in each.
+    pub copies: Vec<(u32, String)>,
 }
 
 /// User flags the window reads.
@@ -69,6 +72,7 @@ impl Info {
                 .iter()
                 .filter_map(|n| info.user_header(n).map(|v| (n.to_string(), v.to_string())))
                 .collect(),
+            copies: Vec::new(),
         })
     }
 }
@@ -139,6 +143,25 @@ pub struct AccountInfo {
     pub special: Special,
     /// INBOX is open in the background process.
     pub inbox: bool,
+    /// [`crate::labels::LabelModel::key`].
+    pub label_model: String,
+    /// Full name, title, and [`crate::labels::Class`] of each label folder.
+    pub label_folders: Vec<(String, String, u8)>,
+    /// Every catalogued folder has been read since the account started.
+    pub labels_ready: bool,
+}
+
+impl AccountInfo {
+    pub fn layout(&self) -> crate::labels::Layout {
+        use crate::labels::{Class, LabelFolder, LabelModel, Layout};
+        let model = LabelModel::from_key(&self.label_model).unwrap_or_default();
+        let folders = self
+            .label_folders
+            .iter()
+            .filter_map(|(f, t, c)| Some(LabelFolder { full_name: f.clone(), title: t.clone(), class: Class::from_u8(*c)? }))
+            .collect();
+        Layout::new(model, folders)
+    }
 }
 
 /// `SpecialFolders` as sent; D-Bus has no optional values, so an empty

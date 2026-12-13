@@ -69,6 +69,8 @@ pub struct Rule {
     /// Star (true) or unstar (false); None leaves it.
     pub star: Option<bool>,
     pub file: Option<Filing>,
+    /// Labels added, by full name; label accounts only.
+    pub labels: Vec<String>,
     /// Later rules are not tried on a message this rule matched.
     pub stop: bool,
     /// The folders whose new mail the rule runs on; empty means INBOX.
@@ -94,11 +96,13 @@ pub struct Outcome {
     pub read: Option<bool>,
     pub star: Option<bool>,
     pub file: Option<Filing>,
+    /// Every matching rule's labels, added before filing.
+    pub labels: Vec<String>,
 }
 
 impl Outcome {
     pub fn is_empty(&self) -> bool {
-        self.read.is_none() && self.star.is_none() && self.file.is_none()
+        self.read.is_none() && self.star.is_none() && self.file.is_none() && self.labels.is_empty()
     }
 }
 
@@ -186,7 +190,7 @@ impl Rule {
     }
 
     pub fn does_anything(&self) -> bool {
-        self.read.is_some() || self.star.is_some() || self.file.is_some()
+        self.read.is_some() || self.star.is_some() || self.file.is_some() || !self.labels.is_empty()
     }
 
     /// The folders the rule runs on.
@@ -213,6 +217,11 @@ pub fn apply(rules: &[Rule], facts: &Facts) -> Outcome {
         }
         if rule.star.is_some() {
             out.star = rule.star;
+        }
+        for l in &rule.labels {
+            if !out.labels.contains(l) {
+                out.labels.push(l.clone());
+            }
         }
         if rule.file.is_some() {
             out.file = rule.file.clone();
@@ -337,6 +346,7 @@ fn read_rule(kf: &glib::KeyFile, group: &str) -> Rule {
         read: toggle("read", "read", "unread"),
         star: toggle("star", "star", "unstar"),
         file,
+        labels: kf.string_list(group, "labels").map(|l| l.iter().map(|f| f.to_string()).filter(|f| !f.is_empty()).collect()).unwrap_or_default(),
         stop: kf.boolean(group, "stop").unwrap_or(false),
         scope: kf.string_list(group, "scope").map(|l| l.iter().map(|f| f.to_string()).collect()).unwrap_or_default(),
     }
@@ -358,6 +368,11 @@ fn write_rule(kf: &glib::KeyFile, group: &str, r: &Rule) {
         Some(Filing::Folder(f)) => format!("folder:{f}"),
     };
     kf.set_string(group, "file", &file);
+    if r.labels.is_empty() {
+        let _ = kf.remove_key(group, "labels");
+    } else {
+        kf.set_value(group, "labels", &crate::settings::raw_list(&r.labels));
+    }
     kf.set_boolean(group, "stop", r.stop);
     if r.scope.is_empty() {
         let _ = kf.remove_key(group, "scope");
@@ -412,7 +427,7 @@ pub fn folder_renamed(account: &str, old: &str, new: &str) -> Result<(), glib::E
             *f = p;
             changed = true;
         }
-        for f in r.scope.iter_mut() {
+        for f in r.scope.iter_mut().chain(r.labels.iter_mut()) {
             if let Some(p) = crate::renamed_path(f, old, new) {
                 *f = p;
                 changed = true;
@@ -506,7 +521,7 @@ mod tests {
         let unread = Rule { conditions: vec![Condition::Attachments(false)], read: Some(false), ..Default::default() };
         assert_eq!(
             apply(&[read.clone(), star.clone(), file.clone(), unread.clone()], &f),
-            Outcome { read: Some(true), star: Some(true), file: Some(Filing::Folder("Lists".into())) }
+            Outcome { read: Some(true), star: Some(true), file: Some(Filing::Folder("Lists".into())), labels: vec![] }
         );
         let stop = Rule { stop: true, ..read.clone() };
         assert_eq!(apply(&[stop, star], &f), Outcome { read: Some(true), ..Default::default() });
@@ -540,6 +555,7 @@ mod tests {
             read: Some(false),
             star: None,
             file: Some(Filing::Folder("Lists/Library".into())),
+            labels: vec!["Work".into(), "Odd; label".into()],
             stop: true,
             scope: vec!["Lists".into(), "Odd; name".into()],
         };

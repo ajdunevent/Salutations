@@ -33,10 +33,26 @@ impl Account {
     /// and in All Mail. Known from the account's IMAP host, as Camel tells
     /// Gmail apart, so it holds before the server answers.
     pub fn is_gmail(&self) -> bool {
+        self.imap_host().is_some_and(|h| is_gmail_host(&h))
+    }
+
+    /// Fastmail, known from the IMAP host, which custom domains share.
+    pub fn is_fastmail(&self) -> bool {
+        self.imap_host().is_some_and(|h| is_fastmail_host(&h))
+    }
+
+    /// A folder whose messages are not to be changed: Fastmail's
+    /// Scheduled, which holds messages waiting to be sent.
+    pub fn read_only_folder(&self, path: &str) -> bool {
+        path == crate::labels::FASTMAIL_SCHEDULED && self.is_fastmail()
+    }
+
+    /// The IMAP server's host name.
+    pub fn imap_host(&self) -> Option<String> {
         self.source
             .extension::<SourceAuthentication>(E_SOURCE_EXTENSION_AUTHENTICATION)
             .and_then(|a| a.host())
-            .is_some_and(|h| is_gmail_host(&h))
+            .map(|h| h.to_string())
     }
 }
 
@@ -44,6 +60,11 @@ impl Account {
 fn is_gmail_host(host: &str) -> bool {
     let host = host.to_ascii_lowercase();
     host.contains(".gmail.com") || host.contains(".googlemail.com")
+}
+
+fn is_fastmail_host(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    host == "fastmail.com" || host.ends_with(".fastmail.com")
 }
 
 const IMAP_BACKEND: &str = "imapx";
@@ -189,5 +210,13 @@ mod tests {
         assert!(is_gmail_host("IMAP.GoogleMail.com"));
         assert!(!is_gmail_host("imap.fastmail.com"));
         assert!(!is_gmail_host("gmail.example.org"));
+    }
+
+    #[test]
+    fn fastmail_hosts() {
+        assert!(is_fastmail_host("imap.fastmail.com"));
+        assert!(is_fastmail_host("IMAP.FastMail.com"));
+        assert!(!is_fastmail_host("fastmail.com.example.org"));
+        assert!(!is_fastmail_host("notfastmail.com"));
     }
 }
