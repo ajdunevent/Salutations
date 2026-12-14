@@ -1013,10 +1013,10 @@ impl Window {
     async fn find_keys(&self, missing: &[String], keyservers: &[String]) -> Vec<(String, Vec<u8>, String, Vec<String>)> {
         let mut found = Vec::new();
         for addr in missing {
-            let Some(data) = crypto::lookup(addr, keyservers).await else { continue };
+            let Some((data, fpr)) = crypto::lookup(addr, keyservers).await else { continue };
             let (ctx, d) = (self.gpg.clone(), data.clone());
             let infos = gio::spawn_blocking(move || ctx.key_data_info_sync(&d).unwrap_or_default()).await.unwrap_or_default();
-            if let Some(k) = infos.into_iter().find(|k| crypto::key_has_address(k, addr)) {
+            if let Some(k) = infos.into_iter().find(|k| k.fingerprint.eq_ignore_ascii_case(&fpr)) {
                 found.push((addr.clone(), data, k.fingerprint, k.user_ids));
             }
         }

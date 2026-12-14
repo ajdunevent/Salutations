@@ -93,3 +93,42 @@ fn sign_encrypt_round_trip() {
     let _ = std::process::Command::new("gpgconf").env("GNUPGHOME", &home).args(["--kill", "all"]).status();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+#[ignore]
+fn found_keys_must_be_usable() {
+    let home = std::env::temp_dir().join(format!("salutations-gpg-found-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    unsafe { std::env::set_var("GNUPGHOME", &home) };
+    let export = |who: &str| std::process::Command::new("gpg").env("GNUPGHOME", &home).args(["--batch", "--export", who]).output().unwrap().stdout;
+    gpg(&home, &["--quick-gen-key", "Old <a@example.org>", "rsa2048", "sign,encr", "never"]);
+    let old = crypto::secret_keys_sync().first().expect("a key").fingerprint.clone();
+    // A server's copy from before the revocation.
+    let unrevoked = export(&old);
+    assert_eq!(crypto::usable_key_in(&unrevoked, "a@example.org").as_deref(), Some(old.as_str()));
+
+    let cert = std::fs::read_to_string(home.join("openpgp-revocs.d").join(format!("{old}.rev"))).unwrap().replace(":-----", "-----");
+    let cert_path = home.join("rev.asc");
+    std::fs::write(&cert_path, cert).unwrap();
+    gpg(&home, &["--import", cert_path.to_str().unwrap()]);
+    assert_eq!(crypto::usable_key_in(&export(&old), "a@example.org"), None);
+    assert_eq!(crypto::usable_key_in(&unrevoked, "a@example.org"), None);
+
+    gpg(&home, &["--quick-gen-key", "New <a@example.org>", "rsa2048", "sign,encr", "never"]);
+    let new = crypto::secret_keys_sync().into_iter().map(|k| k.fingerprint).find(|f| *f != old).expect("the new key");
+    let both = export("a@example.org");
+    assert_eq!(crypto::usable_key_in(&both, "a@example.org").as_deref(), Some(new.as_str()));
+    assert_eq!(crypto::usable_key_in(&both, "b@example.org"), None);
+    // A newer key the keyring holds revoked is passed over for an older one.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    gpg(&home, &["--quick-gen-key", "Newest <a@example.org>", "rsa2048", "sign,encr", "never"]);
+    let newest = crypto::secret_keys_sync().into_iter().map(|k| k.fingerprint).find(|f| *f != old && *f != new).expect("the newest key");
+    let mut mixed = export(&new);
+    mixed.extend(export(&newest));
+    assert_eq!(crypto::usable_key_in(&mixed, "a@example.org").as_deref(), Some(newest.as_str()));
+    let cert = std::fs::read_to_string(home.join("openpgp-revocs.d").join(format!("{newest}.rev"))).unwrap().replace(":-----", "-----");
+    std::fs::write(&cert_path, cert).unwrap();
+    gpg(&home, &["--import", cert_path.to_str().unwrap()]);
+    assert_eq!(crypto::usable_key_in(&mixed, "a@example.org").as_deref(), Some(new.as_str()));
+}

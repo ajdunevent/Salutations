@@ -306,6 +306,11 @@ fn parse_own_keys(listing: &str) -> Vec<OwnKey> {
 /// set to never trust, and that has `address` on a user ID that is not
 /// revoked.
 fn usable_key_for(listing: &str, address: &str) -> Option<String> {
+    usable_keys_for(listing, address).into_iter().next()
+}
+
+/// Every key [`usable_key_for`] would accept, newest first.
+fn usable_keys_for(listing: &str, address: &str) -> Vec<String> {
     let address = address.to_ascii_lowercase();
     // (fingerprint, created, usable, has the address) of each key.
     let mut keys: Vec<(String, i64, bool, bool)> = Vec::new();
@@ -338,7 +343,9 @@ fn usable_key_for(listing: &str, address: &str) -> Option<String> {
             _ => {}
         }
     }
-    keys.into_iter().filter(|k| k.2 && k.3).max_by_key(|k| k.1).map(|k| k.0)
+    let mut keys: Vec<(String, i64, bool, bool)> = keys.into_iter().filter(|k| k.2 && k.3).collect();
+    keys.sort_by_key(|k| std::cmp::Reverse(k.1));
+    keys.into_iter().map(|k| k.0).collect()
 }
 
 /// The address in a user ID such as "Name <address>", lowercased.
@@ -963,17 +970,51 @@ pub fn keyserver_label(address: &str) -> &str {
     address.strip_prefix("hkps://").unwrap_or(address)
 }
 
-/// The public key for `email` from its WKD, else from the first of
-/// `keyservers` that has one; None when none does.
-pub async fn lookup(email: &str, keyservers: &[String]) -> Option<Vec<u8>> {
+/// A usable key for `email` from its WKD, else from the first of
+/// `keyservers` that has one: the key data and the usable key's
+/// fingerprint. Revoked, expired, and other unusable keys count as none.
+pub async fn lookup(email: &str, keyservers: &[String]) -> Option<(Vec<u8>, String)> {
     for url in wkd_urls(email).into_iter().chain(keyservers.iter().map(|k| keyserver_url(k, email))) {
-        if let Ok(data) = crate::remote::fetch_bytes(&url, 512 * 1024).await
-            && !data.is_empty()
-        {
-            return Some(data);
+        let Ok(data) = crate::remote::fetch_bytes(&url, 512 * 1024).await else { continue };
+        if data.is_empty() {
+            continue;
+        }
+        let (d, e) = (data.clone(), email.to_string());
+        if let Ok(Some(fpr)) = gio::spawn_blocking(move || usable_key_in(&d, &e)).await {
+            return Some((data, fpr));
         }
     }
     None
+}
+
+/// The fingerprint of the newest usable key for `address` in `data`, as
+/// [`usable_key_for`] judges, passing over keys the keyring holds as
+/// unusable: a server's copy can lack a revocation the keyring has. Runs
+/// gpg without changing the keyring; blocks.
+pub fn usable_key_in(data: &[u8], address: &str) -> Option<String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new("gpg")
+        .args(["--batch", "--with-colons", "--fixed-list-mode", "--show-keys"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdin = child.stdin.take()?;
+    let data = data.to_vec();
+    // Written apart from the reading, so neither pipe fills up.
+    let writer = std::thread::spawn(move || stdin.write_all(&data));
+    let out = child.wait_with_output().ok()?;
+    let _ = writer.join();
+    usable_keys_for(&String::from_utf8_lossy(&out.stdout), address).into_iter().find(|fpr| {
+        let local = Command::new("gpg")
+            .args(["--batch", "--with-colons", "--fixed-list-mode", "--list-keys", "--", fpr])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        !local.lines().any(|l| l.starts_with("pub:")) || usable_keys_for(&local, address).contains(fpr)
+    })
 }
 
 #[cfg(test)]
