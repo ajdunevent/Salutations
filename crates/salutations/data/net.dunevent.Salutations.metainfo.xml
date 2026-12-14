@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.4" date="2026-12-13">
+      <description>
+        <p>Folders that hold no messages, such as Proton Mail Bridge's Folders and Labels, can no longer be selected in the sidebar, which left the previous folder's messages listed.</p>
+      </description>
+    </release>
     <release version="0.8.3" date="2026-12-13">
       <description>
         <p>A message without a preview gets one in the list as soon as it is opened, instead of only after Salutations is reopened.</p>

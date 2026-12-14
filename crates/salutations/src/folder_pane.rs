@@ -151,7 +151,7 @@ impl FolderPane {
             // The Unified Inbox's icon takes the expander's place.
             expander.set_indent_for_icon(!obj.unified());
             expander.set_child(Some(&row_widget(&obj, on_sync.clone())));
-            item.set_selectable(!obj.is_account());
+            item.set_selectable(obj.unified() || (!obj.is_account() && obj.selectable()));
             item.set_activatable(true);
         });
         let view = gtk::ListView::builder()
@@ -164,7 +164,7 @@ impl FolderPane {
                 return;
             };
             match row.item().and_downcast::<FolderObject>() {
-                Some(o) if o.is_account() => row.set_expanded(!row.is_expanded()),
+                Some(o) if o.is_account() || (!o.unified() && !o.selectable()) => row.set_expanded(!row.is_expanded()),
                 Some(_) => on_pick(),
                 None => {}
             }
