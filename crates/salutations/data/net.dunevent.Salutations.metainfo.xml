@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.6" date="2026-12-14">
+      <description>
+        <p>Opening an account's settings no longer crashes the window on phones whose graphics go through libhybris.</p>
+      </description>
+    </release>
     <release version="0.8.5" date="2026-12-13">
       <description>
         <p>Looking up a recipient's key passes over revoked, expired, and other unusable keys, as if none were found, instead of offering to import a key that cannot be used. A key revoked in your keyring stays revoked even when a server still offers it without its revocation.</p>
