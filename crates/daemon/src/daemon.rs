@@ -722,7 +722,20 @@ impl Daemon {
             "message" => {
                 let (uid, name, u) = args!((String, String, String));
                 let f = self.folder(&uid, &name).await?;
-                match f.message_future(&u, glib::ffi::G_PRIORITY_DEFAULT).await? {
+                let previewless = || f.message_info(&u).and_then(|i| Info::from_camel(&i)).filter(|i| i.preview.is_empty());
+                let had_none = previewless().is_some();
+                let found = f.message_future(&u, glib::ffi::G_PRIORITY_DEFAULT).await;
+                // Camel sets the preview without a folder change.
+                if had_none
+                    && previewless().is_none()
+                    && let Some(info) = f.message_info(&u).and_then(|i| Info::from_camel(&i))
+                {
+                    let mut changed = vec![info];
+                    self.decorate(&uid, &mut changed);
+                    let c = Changes { account: uid.clone(), folder: name.clone(), added: Vec::new(), changed, removed: Vec::new() };
+                    self.emit("changes", c.to_variant());
+                }
+                match found? {
                     Some(msg) => Ok((true, glib::Variant::array_from_fixed_array(&mime_bytes(&msg)?)).to_variant()),
                     None => Ok((false, glib::Variant::array_from_fixed_array::<u8>(&[])).to_variant()),
                 }

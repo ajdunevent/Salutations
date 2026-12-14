@@ -1151,21 +1151,29 @@ impl MessageList {
         self.sync_checks();
     }
 
-    /// Applies new flags from `folder`'s summary to existing rows.
+    /// Applies new flags from `folder`'s summary to existing rows, and
+    /// reloads when a preview arrived.
     pub fn refresh_flags(&self, folder: &camel::Folder, uids: &[String]) {
         let uids: Vec<String> = uids.iter().filter_map(|u| self.key(folder, u)).collect();
         let mut touched_threads = Vec::new();
+        let mut previews = false;
         {
             let mut st = self.state.borrow_mut();
             for t in st.threads.iter_mut() {
                 for m in t.msgs.iter_mut() {
                     if uids.contains(&m.uid) {
+                        let info = folder.message_info(&m.raw);
                         m.flags = folder.message_flags(&m.raw);
-                        m.forwarded = folder.message_info(&m.raw).is_some_and(|i| camel::message_info_user_flag(&i, FORWARDED));
+                        m.forwarded = info.as_ref().is_some_and(|i| camel::message_info_user_flag(i, FORWARDED));
+                        previews |= m.preview.is_empty() && info.and_then(|i| i.preview()).is_some_and(|p| !p.is_empty());
                         touched_threads.push(t.key.clone());
                     }
                 }
             }
+        }
+        if previews {
+            self.reload(self.selected_uid());
+            return;
         }
         let st = self.state.borrow();
         for i in 0..self.store.n_items() {
