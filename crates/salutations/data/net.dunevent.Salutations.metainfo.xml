@@ -70,6 +70,20 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.8" date="2026-12-15">
+      <description>
+        <p>Security fixes, reported by misc-de:</p>
+        <ul>
+          <li>Opening a message no longer lets its sender find out that it was read.</li>
+          <li>Text added around a clearsigned message is no longer shown as signed. A banner says part of the message isn't signed, and its Show button reveals that text, marked as not signed.</li>
+          <li>Importing a key imports it only for the address it was offered for, so it cannot replace someone else's key.</li>
+          <li>Messages crafted to take a long time to display no longer freeze the window.</li>
+          <li>Remote content allowed for a sender or domain is no longer loaded for mail that fails the check for coming from them.</li>
+          <li>A link whose text could not be compared with where it goes now always asks before opening.</li>
+          <li>A draft can no longer make the rich text editor load another page.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.8.7" date="2026-12-14">
       <description>
         <p>Previews made in the background, while checking messages for verified brand logos or running rules, now show in the list right away instead of after the next change to the message.</p>
