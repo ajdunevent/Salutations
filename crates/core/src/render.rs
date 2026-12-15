@@ -412,19 +412,21 @@ fn is_quote_line(line: &str) -> bool {
 /// the quote.
 fn plain_to_html(text: &str) -> String {
     let lines: Vec<&str> = text.lines().collect();
-    let quoted: Vec<bool> = (0..lines.len())
-        .map(|i| {
-            if is_quote_line(lines[i]) {
-                return true;
-            }
-            if !lines[i].trim().is_empty() {
-                return false;
-            }
-            let before = lines[..i].iter().rev().find(|l| !l.trim().is_empty());
-            let after = lines[i + 1..].iter().find(|l| !l.trim().is_empty());
-            before.is_some_and(|l| is_quote_line(l)) && after.is_some_and(|l| is_quote_line(l))
-        })
-        .collect();
+    let mut quoted: Vec<bool> = lines.iter().map(|l| is_quote_line(l)).collect();
+    // Blank lines from `blank` on, waiting for the next line with text. Each
+    // line is looked at once, so a long run of blank lines stays cheap.
+    let mut blank = None;
+    for i in 0..lines.len() {
+        if lines[i].trim().is_empty() {
+            blank.get_or_insert(i);
+        } else if let Some(start) = blank.take()
+            && quoted[i]
+            && start > 0
+            && quoted[start - 1]
+        {
+            quoted[start..i].fill(true);
+        }
+    }
     let mut out = String::new();
     let mut i = 0;
     while i < lines.len() {
@@ -667,9 +669,20 @@ mod tests {
         assert!(html.starts_with("<pre class=\"salutations-plain\">Sure.\n\nOn Monday, Sam wrote:</pre><details"));
         assert!(html.contains("&gt; one\n&gt; two\n&gt;\n\n&gt; three\n&gt; four</pre></details>"));
         assert!(html.ends_with("<pre class=\"salutations-plain\">Bye</pre>"));
+        // Blank lines at the ends or beside other text are not part of a quote.
+        let ends = plain_to_html("\n> a\n\nb\n\n> c\n\n");
+        assert_eq!(ends.matches("plain quoted\">&gt; ").count(), 2, "{ends}");
+        assert!(ends.contains("<pre class=\"salutations-plain\">\nb\n</pre>"), "{ends}");
         let short = plain_to_html("Yes\n> a\n> b");
         assert!(!short.contains("<details"));
         assert!(short.contains("<pre class=\"salutations-plain quoted\">&gt; a\n&gt; b</pre>"));
+    }
+
+    #[test]
+    fn many_blank_lines_are_fast() {
+        let start = std::time::Instant::now();
+        plain_to_html(&format!("a{}b", "\n".repeat(500_000)));
+        assert!(start.elapsed().as_secs() < 5);
     }
 
     #[test]

@@ -310,11 +310,21 @@ fn link_text(text: &str) -> String {
         // Sentence punctuation after an address is not part of it; a
         // closing bracket is, when the address opened one.
         let mut end = m.len();
+        // Closing brackets more than opening ones, kept up to date as the end
+        // moves; counting again for each would take long on a run of them.
+        let extra = |open: char, close: char| m.matches(close).count() as isize - m.matches(open).count() as isize;
+        let (mut round, mut square) = (extra('(', ')'), extra('[', ']'));
         while end > 0 {
             let ch = m[..end].chars().last().expect("non-empty");
             let unbalanced = match ch {
-                ')' => m[..end].matches('(').count() < m[..end].matches(')').count(),
-                ']' => m[..end].matches('[').count() < m[..end].matches(']').count(),
+                ')' => {
+                    round -= 1;
+                    round >= 0
+                }
+                ']' => {
+                    square -= 1;
+                    square >= 0
+                }
                 '.' | ',' | ';' | ':' | '!' | '?' | '*' => true,
                 _ => false,
             };
@@ -419,10 +429,18 @@ mod tests {
     }
 
     #[test]
+    fn many_brackets_are_fast() {
+        let start = std::time::Instant::now();
+        linkify(&format!("https://a.example/{}", ")".repeat(500_000)));
+        assert!(start.elapsed().as_secs() < 5);
+    }
+
+    #[test]
     fn bare_links() {
         assert_eq!(linkify("See https://a.example/x?y=1&amp;z=2."), "See <a href=\"https://a.example/x?y=1&amp;z=2\">https://a.example/x?y=1&amp;z=2</a>.");
         assert_eq!(linkify("(www.a.example/p)"), "(<a href=\"https://www.a.example/p\">www.a.example/p</a>)");
         assert_eq!(linkify("wiki https://en.example/A_(b)"), "wiki <a href=\"https://en.example/A_(b)\">https://en.example/A_(b)</a>");
+        assert_eq!(linkify("((https://a.example/A_(b)[1]]))."), "((<a href=\"https://a.example/A_(b)[1]\">https://a.example/A_(b)[1]</a>])).");
         assert_eq!(linkify("mail bob@a.example!"), "mail <a href=\"mailto:bob@a.example\">bob@a.example</a>!");
         let html = "<a href=\"https://x.example\">https://x.example</a> <style>a{background:url(https://s.example/i)}</style><p title=\"https://t.example\">t</p>";
         assert_eq!(linkify(html), html);
