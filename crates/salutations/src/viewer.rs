@@ -1076,8 +1076,11 @@ impl Viewer {
         self.show_attachments(&s.attachments);
 
         let settings = Settings::get();
-        let by_domain = sender.and_then(Address::domain).is_some_and(|d| settings.remote_domains.contains(&d));
-        let by_sender = sender.is_some_and(|a| settings.remote_senders.contains(&a.email.to_ascii_lowercase()));
+        let forged = r.verification.as_ref().is_some_and(|v| v.failed());
+        let listed_domain = sender.and_then(Address::domain).is_some_and(|d| settings.remote_domains.contains(&d));
+        let listed_sender = sender.is_some_and(|a| settings.remote_senders.contains(&a.email.to_ascii_lowercase()));
+        let by_domain = listed_domain && !forged;
+        let by_sender = listed_sender && !forged;
         let by_message = s.allow_once || r.message_id.as_deref().is_some_and(salutations_core::allowed::contains);
         let allowed = by_domain || by_sender || by_message;
         // Only the rule that allows the content can be removed: the
@@ -1096,9 +1099,21 @@ impl Viewer {
             self.show_menu.set_label("Remove");
             self.show_menu.set_menu_model(Some(&unallow_menu(sender)));
         } else {
-            self.banner_text.set_text("This message contains remote content");
+            if forged && (listed_domain || listed_sender) {
+                let domain = r
+                    .verification
+                    .as_ref()
+                    .and_then(|v| v.from_domain.clone())
+                    .or_else(|| sender.and_then(Address::domain))
+                    .unwrap_or_default();
+                self.banner_text.set_text(&format!(
+                    "This message contains remote content. Not loaded automatically because this message may not be from {domain}."
+                ));
+            } else {
+                self.banner_text.set_text("This message contains remote content");
+            }
             self.show_menu.set_label("Show");
-            self.show_menu.set_menu_model(Some(&remote_menu(sender)));
+            self.show_menu.set_menu_model(Some(&remote_menu(sender.filter(|_| !forged))));
         }
 
         let style = page_style(&self.widget, r);
