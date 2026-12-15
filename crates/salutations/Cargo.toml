@@ -1,6 +1,6 @@
 [package]
 name = "salutations"
-version = "0.8.10"
+version = "0.8.11"
 description = "A small GTK4/libadwaita IMAP mail client for GNOME Online Accounts"
 license.workspace = true
 edition.workspace = true

@@ -40,6 +40,12 @@ pub trait FolderExtManual: IsA<Folder> + 'static {
         }
     }
 
+    /// Those of `uids` whose message has no offline copy.
+    #[doc(alias = "camel_folder_dup_uncached_uids")]
+    fn uncached_uids(&self, uids: &[String]) -> Result<Vec<String>, glib::Error> {
+        unsafe { crate::compat::uncached(self.as_ref().to_glib_none().0, uids) }
+    }
+
     /// Writes changed message information in the folder summary to the
     /// store's database. Camel otherwise saves it only after server work
     /// or when the folder is freed.

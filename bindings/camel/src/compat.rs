@@ -12,6 +12,11 @@ use crate::ffi;
 #[cfg(camel_3_58)]
 unsafe extern "C" {
     fn camel_folder_dup_uids(folder: *mut ffi::CamelFolder) -> *mut glib::ffi::GPtrArray;
+    fn camel_folder_dup_uncached_uids(
+        folder: *mut ffi::CamelFolder,
+        uids: *mut glib::ffi::GPtrArray,
+        error: *mut *mut glib::ffi::GError,
+    ) -> *mut glib::ffi::GPtrArray;
     fn camel_folder_search_sync(
         folder: *mut ffi::CamelFolder,
         expression: *const c_char,
@@ -35,6 +40,11 @@ unsafe extern "C" {
 #[cfg(not(camel_3_58))]
 unsafe extern "C" {
     fn camel_folder_get_uids(folder: *mut ffi::CamelFolder) -> *mut glib::ffi::GPtrArray;
+    fn camel_folder_get_uncached_uids(
+        folder: *mut ffi::CamelFolder,
+        uids: *mut glib::ffi::GPtrArray,
+        error: *mut *mut glib::ffi::GError,
+    ) -> *mut glib::ffi::GPtrArray;
     fn camel_folder_free_uids(folder: *mut ffi::CamelFolder, array: *mut glib::ffi::GPtrArray);
     fn camel_folder_search_by_expression(
         folder: *mut ffi::CamelFolder,
@@ -111,6 +121,31 @@ pub(crate) unsafe fn uids(folder: *mut ffi::CamelFolder) -> Vec<String> {
             }
             out
         }
+    }
+}
+
+pub(crate) unsafe fn uncached(folder: *mut ffi::CamelFolder, uids: &[String]) -> Result<Vec<String>, glib::Error> {
+    unsafe {
+        let array = glib::ffi::g_ptr_array_new_with_free_func(Some(glib::ffi::g_free));
+        for uid in uids {
+            let p: *mut c_char = uid.as_str().to_glib_full();
+            glib::ffi::g_ptr_array_add(array, p as glib::ffi::gpointer);
+        }
+        let mut error = std::ptr::null_mut();
+        #[cfg(camel_3_58)]
+        let out = camel_folder_dup_uncached_uids(folder, array, &mut error);
+        #[cfg(not(camel_3_58))]
+        let out = camel_folder_get_uncached_uids(folder, array, &mut error);
+        // The result can point at the strings in `array`.
+        let uncached = strings(out);
+        if !out.is_null() {
+            #[cfg(camel_3_58)]
+            glib::ffi::g_ptr_array_unref(out);
+            #[cfg(not(camel_3_58))]
+            camel_folder_free_uids(folder, out);
+        }
+        glib::ffi::g_ptr_array_unref(array);
+        if error.is_null() { Ok(uncached) } else { Err(from_glib_full(error)) }
     }
 }
 

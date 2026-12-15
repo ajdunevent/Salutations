@@ -577,11 +577,31 @@ impl Engine {
         };
         let since = if full { None } else { acct.last_cutoff.get() };
         let previous = acct.synced.borrow().clone();
+        let limit = now.as_ref().and_then(|now| settings.window.cutoff(now));
         let (this, acct) = (self.clone(), acct.clone());
+        type Made = std::sync::Arc<std::sync::Mutex<Vec<(String, Vec<crate::ipc::Info>)>>>;
+        let made: Made = Default::default();
+        let tx = made.clone();
+        let hand_on = {
+            let (this, acct, made) = (this.clone(), acct.clone(), made.clone());
+            move || {
+                for (folder, infos) in std::mem::take(&mut *made.lock().expect("not poisoned")) {
+                    log(&format!("{}: {} previews made in {folder}", acct.account.uid, infos.len()));
+                    this.emit(Event::Previews { account: acct.account.uid.clone(), folder, infos });
+                }
+            }
+        };
+        let poll = {
+            let hand_on = hand_on.clone();
+            glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
+                hand_on();
+                glib::ControlFlow::Continue
+            })
+        };
         glib::spawn_future_local(async move {
             let s = store.clone();
             let result = gio::spawn_blocking(move || {
-                let Some(o) = s.dynamic_cast_ref::<camel::OfflineStore>() else { return (HashSet::new(), 0, 0, Vec::new()) };
+                let Some(o) = s.dynamic_cast_ref::<camel::OfflineStore>() else { return (HashSet::new(), 0, 0) };
                 let folders = o.dup_downsync_folders();
                 let names: HashSet<String> =
                     folders.iter().filter_map(|f| f.full_name().map(|n| n.to_string())).collect();
@@ -589,22 +609,17 @@ impl Engine {
                 for f in &folders {
                     // Camel downloads only messages its summary knows, so
                     // the folder is refreshed first.
-                    if let Some(of) = f.dynamic_cast_ref::<camel::OfflineFolder>()
-                        && let Some(expression) = &expression
-                    {
+                    if let Some(expression) = &expression {
                         let fresh = refreshed.is_some() && f.full_name().as_deref() == refreshed.as_deref();
                         let refresh = if fresh { Ok(()) } else { f.refresh_info_sync(None::<&gio::Cancellable>) };
-                        let _ = refresh.and_then(|()| of.downsync_sync(expression.as_deref(), None::<&gio::Cancellable>));
+                        let name = f.full_name().map(|n| n.to_string()).unwrap_or_default();
+                        let mut send = |infos| tx.lock().expect("not poisoned").push((name.clone(), infos));
+                        let _ = refresh.and_then(|()| offline::download(f, expression.as_deref(), limit, &mut send));
                     }
                     if let Some(c) = cutoff {
                         pruned += offline::prune(f, c, since);
                     }
                 }
-                let previews: Vec<(String, Vec<crate::ipc::Info>)> = folders
-                    .iter()
-                    .filter_map(|f| Some((f.full_name()?.to_string(), offline::make_previews(f))))
-                    .filter(|(_, infos)| !infos.is_empty())
-                    .collect();
                 let mut cleared = 0;
                 for name in previous.difference(&names) {
                     if let Ok(Some(f)) = s.folder_sync(name, camel::StoreGetFolderFlags::empty(), None::<&gio::Cancellable>) {
@@ -612,15 +627,13 @@ impl Engine {
                         cleared += 1;
                     }
                 }
-                (names, pruned, cleared, previews)
+                (names, pruned, cleared)
             })
             .await;
+            poll.remove();
+            hand_on();
             acct.maintaining.set(false);
-            if let Ok((names, pruned, cleared, previews)) = result {
-                for (folder, infos) in previews {
-                    log(&format!("{}: {} previews made in {folder}", acct.account.uid, infos.len()));
-                    this.emit(Event::Previews { account: acct.account.uid.clone(), folder, infos });
-                }
+            if let Ok((names, pruned, cleared)) = result {
                 log(&format!(
                     "{}: offline maintenance: {} folders kept, {pruned} bodies pruned, {cleared} folders cleared",
                     acct.account.uid,

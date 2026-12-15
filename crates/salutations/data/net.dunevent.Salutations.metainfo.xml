@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.11" date="2026-12-15">
+      <description>
+        <p>Previews made from downloaded messages appear in the list as the messages download, instead of all at once at the end, and a message whose download failed gets its preview after the next sync instead of the next start.</p>
+      </description>
+    </release>
     <release version="0.8.10" date="2026-12-15">
       <description>
         <p>Messages downloaded for offline use get previews in the list even when the server doesn't provide them, as with Proton Mail Bridge and Pont, and previews are kept when Salutations quits.</p>

@@ -348,37 +348,100 @@ pub fn clear_folder(folder: &camel::Folder) {
 static TRIED: std::sync::LazyLock<std::sync::Mutex<HashSet<(String, String)>>> =
     std::sync::LazyLock::new(Default::default);
 
-/// Gives messages without a preview one from their offline copy, as
-/// Camel does only when a message is opened, and returns their UIDs. Each
-/// message is tried once a session. Blocks.
-pub fn make_previews(folder: &camel::Folder) -> Vec<crate::ipc::Info> {
-    let name = folder.full_name().map(|n| n.to_string()).unwrap_or_default();
-    let store = folder.parent_store().and_then(|s| s.uid()).map(|u| u.to_string()).unwrap_or_default();
-    let mut made = Vec::new();
-    for uid in folder.uids() {
-        let uid = uid.to_string();
-        let Some(info) = folder.message_info(&uid) else { continue };
-        if info.preview().is_some_and(|p| !p.is_empty()) {
-            continue;
-        }
-        if !TRIED.lock().expect("not poisoned").insert((format!("{store}/{name}"), uid.clone())) {
-            continue;
-        }
-        let msg: Option<camel::MimeMessage> = unsafe {
-            from_glib_full(camel::ffi::camel_folder_get_message_cached(
-                folder.to_glib_none().0,
-                uid.to_glib_none().0,
-                std::ptr::null_mut(),
-            ))
-        };
-        if msg.is_some()
-            && info.preview().is_some_and(|p| !p.is_empty())
-            && let Some(info) = crate::ipc::Info::from_camel(&info)
-        {
-            made.push(info);
+/// The message's summary with a preview made from its offline copy, as
+/// Camel makes one only when a message is opened; None when it has one,
+/// has no offline copy, or yields none. A copy that was read is not read
+/// again this session.
+fn make_preview(folder: &camel::Folder, key: &str, uid: &str) -> Option<crate::ipc::Info> {
+    let info = folder.message_info(uid)?;
+    if info.preview().is_some_and(|p| !p.is_empty()) || TRIED.lock().expect("not poisoned").contains(&(key.to_string(), uid.to_string())) {
+        return None;
+    }
+    let msg: Option<camel::MimeMessage> = unsafe {
+        from_glib_full(camel::ffi::camel_folder_get_message_cached(
+            folder.to_glib_none().0,
+            uid.to_glib_none().0,
+            std::ptr::null_mut(),
+        ))
+    };
+    msg?;
+    TRIED.lock().expect("not poisoned").insert((key.to_string(), uid.to_string()));
+    info.preview().is_some_and(|p| !p.is_empty()).then(|| crate::ipc::Info::from_camel(&info)).flatten()
+}
+
+/// Previews made, handed on about once a second.
+struct Batches<'a> {
+    infos: Vec<crate::ipc::Info>,
+    last: std::time::Instant,
+    send: &'a mut dyn FnMut(Vec<crate::ipc::Info>),
+}
+
+impl Batches<'_> {
+    fn push(&mut self, info: crate::ipc::Info) {
+        self.infos.push(info);
+        if self.last.elapsed() >= std::time::Duration::from_secs(1) {
+            self.flush();
         }
     }
-    made
+
+    fn flush(&mut self) {
+        if !self.infos.is_empty() {
+            (self.send)(std::mem::take(&mut self.infos));
+        }
+        self.last = std::time::Instant::now();
+    }
+}
+
+/// Downloads the folder's messages as Camel's offline download does
+/// (`expression`, and messages sent after `limit` when given), giving each
+/// message without a preview one, those already downloaded first, and
+/// passing them to `send` as they are made. Stops at the first error
+/// other than a message moved away meanwhile. Blocks.
+pub fn download(
+    folder: &camel::Folder,
+    expression: Option<&str>,
+    limit: Option<i64>,
+    send: &mut dyn FnMut(Vec<crate::ipc::Info>),
+) -> Result<(), glib::Error> {
+    let key = format!(
+        "{}/{}",
+        folder.parent_store().and_then(|s| s.uid()).unwrap_or_default(),
+        folder.full_name().unwrap_or_default()
+    );
+    let mut batches = Batches { infos: Vec::new(), last: std::time::Instant::now(), send };
+    let all: Vec<String> = folder.uids().into_iter().map(|u| u.to_string()).collect();
+    for uid in &all {
+        if let Some(info) = make_preview(folder, &key, uid) {
+            batches.push(info);
+        }
+    }
+    batches.flush();
+    let wanted = match (limit, expression) {
+        (Some(l), e) => folder.search_sync(&format!("(match-all (and {} (> (get-sent-date) {l})))", e.unwrap_or("")), None::<&gio::Cancellable>)?,
+        (None, Some(e)) => folder.search_sync(e, None::<&gio::Cancellable>)?,
+        (None, None) => all,
+    };
+    for uid in folder.uncached_uids(&wanted)? {
+        if let Some(l) = limit
+            && folder.message_info(&uid).is_none_or(|i| i.date_sent() <= l)
+        {
+            continue;
+        }
+        match folder.synchronize_message_sync(&uid, None::<&gio::Cancellable>) {
+            Ok(()) => {
+                if let Some(info) = make_preview(folder, &key, &uid) {
+                    batches.push(info);
+                }
+            }
+            Err(e) if e.matches(camel::FolderError::InvalidUid) => {}
+            Err(e) => {
+                batches.flush();
+                return Err(e);
+            }
+        }
+    }
+    batches.flush();
+    Ok(())
 }
 
 pub fn prune(folder: &camel::Folder, cutoff: i64, since: Option<i64>) -> usize {
