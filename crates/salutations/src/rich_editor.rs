@@ -163,11 +163,15 @@ impl RichEditor {
                 }
             }
         });
-        // Nothing navigates away from the page, whatever is clicked.
+        // Nothing navigates away from the page, whatever is clicked; a meta
+        // refresh is an Other navigation too.
         this.web.connect_decide_policy(|_, decision, kind| {
             if kind == webkit::PolicyDecisionType::NavigationAction
                 && let Some(nav) = decision.downcast_ref::<webkit::NavigationPolicyDecision>()
-                && nav.navigation_action().is_some_and(|a| a.navigation_type() != webkit::NavigationType::Other)
+                && nav.navigation_action().is_some_and(|a| {
+                    let uri = a.request().and_then(|r| r.uri()).unwrap_or_default();
+                    a.navigation_type() != webkit::NavigationType::Other || !uri.starts_with("about:")
+                })
             {
                 decision.ignore();
                 return true;
