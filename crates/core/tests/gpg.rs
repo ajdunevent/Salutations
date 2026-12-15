@@ -175,3 +175,42 @@ fn clearsigned_shows_only_signed_text() {
     let _ = std::process::Command::new("gpgconf").env("GNUPGHOME", &home).args(["--kill", "all"]).status();
     let _ = std::fs::remove_dir_all(&home);
 }
+
+#[test]
+#[ignore]
+fn imports_only_the_offered_address() {
+    let dir = |name: &str| {
+        let d = std::env::temp_dir().join(format!("salutations-gpg-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        d
+    };
+    let (theirs, home) = (dir("import-theirs"), dir("import"));
+    let list = |home: &std::path::Path| {
+        let out = std::process::Command::new("gpg").env("GNUPGHOME", home).args(["--batch", "--with-colons", "--list-keys"]).output().unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    // A key for Mallory that also names Bob, and a second one for Bob.
+    gpg(&theirs, &["--quick-gen-key", "Mallory <mallory@example.net>", "default", "default", "never"]);
+    let fpr = list(&theirs).lines().find(|l| l.starts_with("fpr")).unwrap().split(':').nth(9).unwrap().to_string();
+    gpg(&theirs, &["--quick-add-uid", &fpr, "Bob <bob@example.org>"]);
+    gpg(&theirs, &["--quick-gen-key", "Bob B <bob@example.org>", "default", "default", "never"]);
+    let data = std::process::Command::new("gpg").env("GNUPGHOME", &theirs).args(["--batch", "--export"]).output().unwrap().stdout;
+
+    unsafe { std::env::set_var("GNUPGHOME", &home) };
+    let bob = || crypto::resolve_keys_sync(&["bob@example.org".to_string()]);
+    assert!(crypto::import_key_for_sync(&data, "carol@example.org").is_err());
+    assert!(crypto::import_key_for_sync(&data, "x@example.org || mbox = bob@example.org").is_err());
+    assert!(crypto::import_key_for_sync(b"not a key", "mallory@example.net").is_err());
+    assert!(bob().is_err());
+    crypto::import_key_for_sync(&data, "Mallory@example.net").unwrap();
+    assert_eq!(crypto::resolve_keys_sync(&["mallory@example.net".to_string()]), Ok(vec![fpr.clone()]));
+    assert!(bob().is_err(), "{}", list(&home));
+    // Again, now that the key is known: still not for Bob.
+    crypto::import_key_for_sync(&data, "mallory@example.net").unwrap();
+    assert!(bob().is_err(), "{}", list(&home));
+    for h in [&theirs, &home] {
+        let _ = std::process::Command::new("gpgconf").env("GNUPGHOME", h).args(["--kill", "all"]).status();
+        let _ = std::fs::remove_dir_all(h);
+    }
+}

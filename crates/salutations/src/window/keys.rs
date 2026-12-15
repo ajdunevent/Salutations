@@ -99,10 +99,9 @@ impl Window {
     }
 
     fn import_carried(self: &Rc<Self>, key: CarriedKey, sender: String, asked: bool) {
-        let (this, ctx) = (self.clone(), self.gpg.clone());
+        let this = self.clone();
         glib::spawn_future_local(async move {
-            let data = key.data.clone();
-            let result = gio::spawn_blocking(move || ctx.import_key_sync(&data)).await;
+            let result = gio::spawn_blocking(move || crypto::import_key_for_sync(&key.data, &key.address)).await;
             match result {
                 Ok(Ok(())) if asked => this.toast(&format!("Imported {sender}'s key"), false),
                 Ok(Ok(())) => {}

@@ -1057,12 +1057,11 @@ impl Window {
                 return;
             }
             let (this, done) = (this.clone(), done.clone());
-            let datas: Vec<Vec<u8>> = found.iter().map(|f| f.1.clone()).collect();
+            let keys: Vec<(String, Vec<u8>)> = found.iter().map(|f| (f.0.clone(), f.1.clone())).collect();
             glib::spawn_future_local(async move {
-                let ctx = this.gpg.clone();
                 let result = gio::spawn_blocking(move || {
-                    for d in datas {
-                        ctx.import_key_sync(&d)?;
+                    for (address, data) in keys {
+                        crypto::import_key_for_sync(&data, &address)?;
                     }
                     Ok::<(), glib::Error>(())
                 })

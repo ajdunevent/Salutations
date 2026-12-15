@@ -1027,6 +1027,42 @@ pub async fn lookup(email: &str, keyservers: &[String]) -> Option<(Vec<u8>, Stri
     None
 }
 
+/// Imports from `data` the keys that name `address`, with that user ID
+/// only. A key block can hold further keys, and a key further user IDs, for
+/// anyone's address: imported along, they would be used for mail to those
+/// people without having been offered to the user. Runs gpg; blocks.
+pub fn import_key_for_sync(data: &[u8], address: &str) -> Result<(), glib::Error> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let failed = |m: &str| glib::Error::new(gio::IOErrorEnum::Failed, m);
+    let address = address.to_ascii_lowercase();
+    // The address becomes part of a filter expression, so nothing that could
+    // end or extend the comparison gets in.
+    let plain = |c: char| c.is_alphanumeric() || "@.!#$%'*+-/=?^_`{}~".contains(c);
+    if !address.contains('@') || !address.chars().all(plain) {
+        return Err(failed("The address cannot be matched to a key"));
+    }
+    let mut child = Command::new("gpg")
+        .args(["--batch", "--status-fd", "1", "--import-filter", &format!("keep-uid=mbox = {address}"), "--import"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| failed(&format!("Cannot run gpg: {e}")))?;
+    let mut stdin = child.stdin.take().expect("piped");
+    let data = data.to_vec();
+    // Written apart from the reading, so neither pipe fills up.
+    let writer = std::thread::spawn(move || stdin.write_all(&data));
+    let out = child.wait_with_output().map_err(|e| failed(&e.to_string()))?;
+    let _ = writer.join();
+    if String::from_utf8_lossy(&out.stdout).lines().any(|l| l.starts_with("[GNUPG:] IMPORT_OK ")) {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("gpg imported no key").trim();
+    Err(failed(line.trim_start_matches("gpg: ")))
+}
+
 /// The fingerprint of the newest usable key for `address` in `data`, as
 /// [`usable_key_for`] judges, passing over keys the keyring holds as
 /// unusable: a server's copy can lack a revocation the keyring has. Runs
