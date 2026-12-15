@@ -120,7 +120,7 @@ impl RichEditor {
         let mut builder = webkit::WebView::builder().settings(&settings).user_content_manager(&manager).vexpand(true);
         match RELATED.with_borrow(|r| r.as_ref().and_then(|w| w.upgrade())) {
             Some(related) => builder = builder.related_view(&related),
-            None => builder = builder.network_session(&webkit::NetworkSession::new_ephemeral()),
+            None => builder = builder.network_session(&crate::viewer::offline_session()),
         }
         let web = builder.build();
         web.add_css_class("rich-editor");

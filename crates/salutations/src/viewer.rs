@@ -114,6 +114,19 @@ pub fn register_cid_scheme() {
     });
 }
 
+/// A network session that cannot connect or look up names. A page needs
+/// only `cid:` and the remote scheme, which the app answers itself. The
+/// Content-Security-Policy stops loads, but not a `<link>` that asks for a
+/// connection ahead of use, which would tell a sender that the message was
+/// opened.
+pub(crate) fn offline_session() -> webkit::NetworkSession {
+    let session = webkit::NetworkSession::new_ephemeral();
+    // GIO has no handler for this proxy type and fails before any traffic.
+    let nowhere = webkit::NetworkProxySettings::new(Some("none://"), &[]);
+    session.set_proxy_settings(webkit::NetworkProxyMode::Custom, Some(&nowhere));
+    session
+}
+
 const CSP_BLOCKED: &str = "default-src 'none'; img-src cid: data:; style-src 'unsafe-inline'; font-src data:";
 /// Images, stylesheets, and fonts come only through the remote scheme,
 /// which caches them; nothing loads from the network directly.
@@ -353,7 +366,7 @@ impl Viewer {
         settings.set_enable_back_forward_navigation_gestures(false);
         let web = webkit::WebView::builder()
             .settings(&settings)
-            .network_session(&webkit::NetworkSession::new_ephemeral())
+            .network_session(&offline_session())
             .vexpand(true)
             .build();
         crate::rich_editor::set_related(&web);
