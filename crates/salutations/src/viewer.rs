@@ -1134,6 +1134,11 @@ impl Viewer {
                 }
             }
         };
+        let text = if p.unsigned_text {
+            format!("{text}. The message also has text that is not signed, which is not shown.")
+        } else {
+            text
+        };
         self.crypto_icon.set_icon_name(Some(icon));
         self.crypto_text.set_label(&text);
         self.crypto_text.set_tooltip_text(Some(&text));

@@ -504,6 +504,9 @@ pub struct Protection {
     /// Decryption failed; the message cannot be shown.
     pub decrypt_error: Option<String>,
     pub signature: Option<Signature>,
+    /// The message has text outside its clearsigned block, which the
+    /// signature does not cover and which is left out.
+    pub unsigned_text: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -794,12 +797,14 @@ fn inline_sync(ctx: &GpgContext, part: &MimePart) -> Option<(MimePart, Protectio
         return None;
     }
     // Camel recognises inline PGP by these private content types.
-    let wrapped = MimePart::new();
-    let kind = if encrypted { "application/x-inlinepgp-encrypted" } else { "application/x-inlinepgp-signed" };
-    MimePartExt::set_content(&wrapped, text.as_bytes(), Some(kind));
+    let wrap = |text: &str, kind: &str| {
+        let wrapped = MimePart::new();
+        MimePartExt::set_content(&wrapped, text.as_bytes(), Some(kind));
+        wrapped
+    };
     let mut prot = Protection { encrypted, ..Default::default() };
     if encrypted {
-        match ctx.decrypt_sync(&wrapped) {
+        match ctx.decrypt_sync(&wrap(&text, "application/x-inlinepgp-encrypted")) {
             Ok((out, v)) => {
                 prot.signature = signature_of(&v);
                 Some((out, prot))
@@ -810,9 +815,18 @@ fn inline_sync(ctx: &GpgContext, part: &MimePart) -> Option<(MimePart, Protectio
             }
         }
     } else {
+        // gpg reports on the signed block and ignores text around it, so
+        // that block alone is checked and shown: anything else would appear
+        // under the signer's name.
         let shown = MimePart::new();
-        MimePartExt::set_content(&shown, strip_clearsign(&text).as_bytes(), Some("text/plain; charset=utf-8"));
-        prot.signature = Some(match ctx.verify_sync(&wrapped) {
+        let Some(block) = clearsigned(&text) else {
+            MimePartExt::set_content(&shown, text.as_bytes(), Some("text/plain; charset=utf-8"));
+            prot.signature = Some(Signature::failed("the signed text is damaged"));
+            return Some((shown, prot));
+        };
+        MimePartExt::set_content(&shown, block.text.as_bytes(), Some("text/plain; charset=utf-8"));
+        prot.unsigned_text = block.surrounded;
+        prot.signature = Some(match ctx.verify_sync(&wrap(&block.armor, "application/x-inlinepgp-signed")) {
             Ok(v) => signature_of(&v)?,
             Err(e) => Signature::failed(e.message()),
         });
@@ -820,24 +834,50 @@ fn inline_sync(ctx: &GpgContext, part: &MimePart) -> Option<(MimePart, Protectio
     }
 }
 
-/// The text of a clearsigned block without its armor lines, signature, and
-/// dash-escaping.
-fn strip_clearsign(text: &str) -> String {
-    let mut out = Vec::new();
-    let mut state = 0; // 0 before, 1 headers, 2 text, 3 signature
-    for line in text.lines() {
-        match state {
-            0 if line.starts_with("-----BEGIN PGP SIGNED MESSAGE-----") => state = 1,
-            0 => out.push(line.to_string()),
-            1 if line.trim().is_empty() => state = 2,
-            1 => {}
-            2 if line.starts_with("-----BEGIN PGP SIGNATURE-----") => state = 3,
-            2 => out.push(line.strip_prefix("- ").unwrap_or(line).to_string()),
-            3 if line.starts_with("-----END PGP SIGNATURE-----") => state = 0,
-            _ => {}
+/// The first clearsigned block of a text.
+#[derive(Debug, PartialEq, Eq)]
+struct Clearsigned {
+    /// The block itself, armor lines included, for gpg.
+    armor: String,
+    /// The signed text without dash-escaping.
+    text: String,
+    /// There is text before or after the block.
+    surrounded: bool,
+}
+
+/// Reads the first clearsigned block as strictly as gpg does, so that the
+/// text returned is the text gpg checks. None when it is incomplete, has a
+/// header other than `Hash`, or holds an unescaped armor line.
+fn clearsigned(text: &str) -> Option<Clearsigned> {
+    // gpg allows trailing blanks on armor lines, and ends the headers at a
+    // line of nothing else.
+    let bare = |l: &str| l.trim_end_matches([' ', '\t', '\r']).to_string();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let begin = lines.iter().position(|l| bare(l) == "-----BEGIN PGP SIGNED MESSAGE-----")?;
+    let mut at = begin + 1;
+    while !bare(lines.get(at)?).is_empty() {
+        if !lines[at].starts_with("Hash:") {
+            return None;
         }
+        at += 1;
     }
-    out.join("\n")
+    at += 1;
+    let mut signed = Vec::new();
+    while bare(lines.get(at)?) != "-----BEGIN PGP SIGNATURE-----" {
+        let line = lines[at].trim_end_matches('\r');
+        match line.strip_prefix("- ") {
+            Some(escaped) => signed.push(escaped),
+            None if line.starts_with('-') => return None,
+            None => signed.push(line),
+        }
+        at += 1;
+    }
+    let end = at + lines[at..].iter().position(|l| bare(l) == "-----END PGP SIGNATURE-----")?;
+    Some(Clearsigned {
+        armor: format!("{}\n", lines[begin..=end].join("\n")),
+        text: signed.join("\n"),
+        surrounded: lines[..begin].iter().chain(&lines[end + 1..]).any(|l| !l.trim().is_empty()),
+    })
 }
 
 // Sending
@@ -1032,6 +1072,28 @@ mod tests {
     }
 
     #[test]
+    fn clearsigned_blocks() {
+        let block = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nHi\n- - dash\n-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----";
+        let c = clearsigned(block).expect("a block");
+        assert_eq!((c.text.as_str(), c.surrounded), ("Hi\n- dash", false));
+        assert_eq!(clearsigned(&block.replace('\n', "\r\n")).expect("a block").text, "Hi\n- dash");
+        // Text around the block, and a second block, are not signed text.
+        let c = clearsigned(&format!("Pay X\n{block}\nand Y\n{block}\n")).expect("a block");
+        assert_eq!((c.text.as_str(), c.surrounded), ("Hi\n- dash", true));
+        assert_eq!(c.armor, format!("{block}\n"));
+        // What gpg would read differently is not read at all.
+        for bad in [
+            block.replace("Hash: SHA512", "Pay X"),
+            block.replace("Hash: SHA512\n\n", "\u{a0}\nPay X\n\n"),
+            block.replace("- - dash", "-----BEGIN PGP SIGNED MESSAGE-----\n\nx"),
+            block.replace("-----END PGP SIGNATURE-----", ""),
+            block.replace("MESSAGE-----", "MESSAGE-----x"),
+        ] {
+            assert_eq!(clearsigned(&bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn keyserver_addresses() {
         assert_eq!(keyserver_address(" keys.example.org/ ").as_deref(), Some("hkps://keys.example.org"));
         assert_eq!(keyserver_address("hkp://keys.example.org").as_deref(), Some("hkp://keys.example.org"));
@@ -1063,12 +1125,6 @@ mod tests {
         let keys = parse_secret_keys(listing);
         assert_eq!(keys, vec![SecretKey { fingerprint: "FPR1".into(), user_id: "Alice : A <alice@example.org>".into() }]);
         assert_eq!(user_id_email(&keys[0].user_id).as_deref(), Some("alice@example.org"));
-    }
-
-    #[test]
-    fn clearsign() {
-        let t = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nHello\n- -- dashed\n-----BEGIN PGP SIGNATURE-----\nabc\n-----END PGP SIGNATURE-----\n";
-        assert_eq!(strip_clearsign(t), "Hello\n-- dashed");
     }
 
     #[test]

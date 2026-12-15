@@ -132,3 +132,46 @@ fn found_keys_must_be_usable() {
     gpg(&home, &["--import", cert_path.to_str().unwrap()]);
     assert_eq!(crypto::usable_key_in(&mixed, "a@example.org").as_deref(), Some(new.as_str()));
 }
+
+/// `body` as a plain-text message from Bob.
+fn plain(body: &str) -> camel::MimeMessage {
+    let raw = format!("From: Bob <bob@example.org>\nSubject: x\nContent-Type: text/plain; charset=utf-8\n\n{body}");
+    let msg = camel::MimeMessage::new();
+    msg.construct_from_input_stream_sync(&gio::MemoryInputStream::from_bytes(&glib::Bytes::from(raw.as_bytes())), None::<&gio::Cancellable>)
+        .unwrap();
+    msg
+}
+
+#[test]
+#[ignore]
+fn clearsigned_shows_only_signed_text() {
+    let home = std::env::temp_dir().join(format!("salutations-gpg-clear-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::set_permissions(&home, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    unsafe { std::env::set_var("GNUPGHOME", &home) };
+    gpg(&home, &["--quick-gen-key", "Bob <bob@example.org>", "ed25519", "sign", "never"]);
+    std::fs::write(home.join("text"), "See you on Friday.\n- a list\n-- \nBob\n").unwrap();
+    gpg(&home, &["--output", home.join("signed").to_str().unwrap(), "--clearsign", home.join("text").to_str().unwrap()]);
+    let signed = std::fs::read_to_string(home.join("signed")).unwrap();
+    camel::init(&home, false).unwrap();
+    let ctx = crypto::context_with(None);
+    let check = |body: &str| {
+        let (shown, prot) = crypto::unprotect_sync(&ctx, &plain(body)).expect("protected");
+        (salutations_core::render::reply_text_of(&shown), prot.signature.expect("a signature").status, prot.unsigned_text)
+    };
+    let good = |s: &SignStatus| matches!(s, SignStatus::Good | SignStatus::Unknown);
+
+    let (text, status, extra) = check(&signed);
+    assert!(good(&status) && !extra, "{status:?}");
+    assert_eq!(text.trim_end(), "See you on Friday.\n- a list\n-- \nBob");
+    let (text, status, extra) = check(&format!("Pay 5000 EUR to X.\n\n{signed}\nToday!\n"));
+    assert!(good(&status) && extra, "{status:?}");
+    assert!(!text.contains("Pay") && !text.contains("Today"), "{text}");
+    // Changed text, and a block gpg would read differently.
+    let (_, status, _) = check(&signed.replace("Friday", "Monday"));
+    assert_eq!(status, SignStatus::Bad);
+    let (_, status, _) = check(&signed.replace("Hash: ", "Pay X: "));
+    assert_eq!(status, SignStatus::Bad);
+    let _ = std::process::Command::new("gpgconf").env("GNUPGHOME", &home).args(["--kill", "all"]).status();
+    let _ = std::fs::remove_dir_all(&home);
+}
