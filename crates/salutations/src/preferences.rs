@@ -657,7 +657,7 @@ fn accounts_page(
         let name = entry.account.display_name();
         let row = adw::ActionRow::builder()
             .title(glib::markup_escape_text(&name))
-            .subtitle(glib::markup_escape_text(entry.account.address.as_deref().unwrap_or("")))
+            .subtitle(glib::markup_escape_text(entry.account.address().as_deref().unwrap_or("")))
             .activatable(true)
             .build();
         let up = gtk::Button::builder()
@@ -1162,7 +1162,7 @@ fn encryption_group(account: &Account) -> adw::PreferencesGroup {
         });
     }
     {
-        let (row, address) = (key.clone(), account.address.clone());
+        let (row, address) = (key.clone(), account.address());
         let (uid, deps) = (uid.clone(), dependents.clone());
         select.connect_clicked(move |button| {
             let (listed, current) = (keys.borrow().clone(), chosen.borrow().clone());

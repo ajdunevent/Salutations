@@ -482,7 +482,7 @@ impl Window {
                     (ctl.clone(), folder.clone(), handler)
                 })
                 .collect();
-            let sources = opened.iter().map(|f| Source { folder: f.clone(), own: ctl.account.address.clone(), label: None }).collect();
+            let sources = opened.iter().map(|f| Source { folder: f.clone(), own: ctl.account.address(), label: None }).collect();
             this.list.set_in_archive(false);
             this.list.set_read_only(false);
             this.list.set_sources_filtered(sources, true, Filter { labels, ..Default::default() });

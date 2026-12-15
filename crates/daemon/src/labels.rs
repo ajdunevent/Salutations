@@ -42,6 +42,9 @@ pub(crate) struct LabelState {
     released: Cell<bool>,
     /// Folders were opened while a pass ran, so another pass follows.
     pass_again: Cell<bool>,
+    /// The account's address when its type was last worked out; None
+    /// before then.
+    pub address: RefCell<Option<Option<String>>>,
 }
 
 impl LabelState {
@@ -62,7 +65,8 @@ impl Daemon {
     /// catalogued ones not yet open. True when the layout changed.
     pub(crate) fn update_labels(self: &Rc<Self>, acct: &Rc<AccountState>, nodes: &[camel::FolderNode]) -> bool {
         let fastmail_labels = acct.account.is_fastmail() && Settings::get().organizes_by_labels(acct.uid());
-        let address = acct.account.address.clone().unwrap_or_default();
+        let address = acct.account.address().unwrap_or_default();
+        *self.labels(acct.uid()).address.borrow_mut() = Some(acct.account.address());
         let known = salutations_core::proton::known(&address);
         let mut proton_mail = known;
         // Only a tree that could be Bridge's sends the domain to DNS.

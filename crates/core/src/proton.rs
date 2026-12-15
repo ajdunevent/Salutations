@@ -96,8 +96,18 @@ pub fn is_gluon(greeting: &str) -> bool {
     letters.contains("gluonsessionid")
 }
 
-/// Whether the account's IMAP server greets as Gluon, from a connection of
-/// its own that only reads the greeting; None when it could not be asked.
+/// Pont's greeting is "Pont <version> ready", after the response code.
+pub fn is_pont(greeting: &str) -> bool {
+    let text = greeting.rsplit_once(']').map_or(greeting, |(_, t)| t);
+    let text = text.trim_start().strip_prefix("* OK").unwrap_or(text);
+    let words: Vec<String> =
+        text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_ascii_lowercase).collect();
+    words.first().is_some_and(|w| w == "pont") && words.last().is_some_and(|w| w == "ready")
+}
+
+/// Whether the account's IMAP server greets as Gluon or Pont, from a
+/// connection of its own that only reads the greeting; None when it could
+/// not be asked.
 /// A certificate that fails is accepted only as Online Accounts allows.
 pub async fn gluon_server(registry: &edataserver::SourceRegistry, store: &crate::camel::Store, account: &crate::Account) -> Option<bool> {
     let (host, port, tls) = crate::offline::server(registry, account)?;
@@ -119,7 +129,8 @@ pub async fn gluon_server(registry: &edataserver::SourceRegistry, store: &crate:
     let line = reader.read_line_utf8_future(glib::Priority::DEFAULT).await.ok().flatten();
     let _ = conn.output_stream().write_all_future(b"g1 LOGOUT\r\n".to_vec(), glib::Priority::DEFAULT).await;
     let _ = conn.close_future(glib::Priority::DEFAULT).await;
-    Some(is_gluon(&line?))
+    let line = line?;
+    Some(is_gluon(&line) || is_pont(&line))
 }
 
 #[cfg(test)]
@@ -149,6 +160,16 @@ mod tests {
         assert!(is_gluon("* OK [CAPABILITY IMAP4rev1 IDLE] Proton Mail Bridge 03.27.02 - gluon session ID 142"));
         assert!(is_gluon("* OK [CAPABILITY IMAP4rev1] Some Fork 1.0 - Gluon session id 7"));
         assert!(!is_gluon("* OK [CAPABILITY IMAP4rev1] Dovecot ready."));
+    }
+
+    #[test]
+    fn pont_greetings() {
+        assert!(is_pont("* OK [CAPABILITY IMAP4rev1 MOVE AUTH=PLAIN] Pont 0.1.0 ready"));
+        assert!(is_pont("* OK [CAPABILITY IMAP4rev1] Pont ready"));
+        assert!(is_pont("* OK PONT 2 ready."));
+        assert!(!is_pont("* OK [CAPABILITY IMAP4rev1] Pontoon ready"));
+        assert!(!is_pont("* OK [CAPABILITY IMAP4rev1] Dovecot ready."));
+        assert!(!is_pont("* OK [CAPABILITY IMAP4rev1] Pont is not ready yet"));
     }
 
     #[test]

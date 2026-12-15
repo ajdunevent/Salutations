@@ -1239,7 +1239,7 @@ impl Window {
         let weak = Rc::downgrade(self);
         self.viewer.set_account_address(move |folder| {
             let this = weak.upgrade()?;
-            this.account_of(folder).and_then(|c| c.account.address.clone())
+            this.account_of(folder).and_then(|c| c.account.address())
         });
         let weak = Rc::downgrade(self);
         self.list.connect_quick(move |action, folder, uids, thread| {
@@ -1902,7 +1902,7 @@ impl Window {
             let archive = ctl.eng.special().as_ref().and_then(|s| s.archive.clone());
             this.list.set_in_archive(archive.as_deref() == folder.full_name().as_deref());
             this.list.set_read_only(ctl.account.read_only_folder(&obj.full_name()));
-            this.list.set_folder(Some(&folder), ctl.account.address.clone());
+            this.list.set_folder(Some(&folder), ctl.account.address());
             this.report_shown();
             this.update_filter();
             crate::debug::log(&format!("{}: {} listed", ctl.account.uid, obj.full_name()));

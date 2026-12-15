@@ -11,12 +11,8 @@ pub struct Account {
     pub uid: String,
     /// Camel provider protocol; "imapx" for every listed account.
     pub backend_name: String,
-    /// The account's own address, from its mail identity.
-    pub address: Option<String>,
     pub source: Source,
-    /// The mail identity source: name, address, aliases, and the SMTP
-    /// transport.
-    pub identity: Option<Source>,
+    registry: SourceRegistry,
 }
 
 impl Account {
@@ -70,10 +66,21 @@ fn is_fastmail_host(host: &str) -> bool {
 const IMAP_BACKEND: &str = "imapx";
 
 impl Account {
+    /// The mail identity source: name, address, aliases, and the SMTP
+    /// transport. Looked up each time: the registry can add it after the
+    /// account.
+    pub fn identity(&self) -> Option<Source> {
+        let uid = self.source.extension::<SourceMailAccount>(E_SOURCE_EXTENSION_MAIL_ACCOUNT)?.identity_uid()?;
+        self.registry.ref_source(&uid)
+    }
+
+    /// The account's own address, from its mail identity, lowercased.
+    pub fn address(&self) -> Option<String> {
+        self.identity_ext()?.address().map(|a| a.to_ascii_lowercase())
+    }
+
     fn identity_ext(&self) -> Option<SourceMailIdentity> {
-        self.identity
-            .as_ref()?
-            .extension::<SourceMailIdentity>(E_SOURCE_EXTENSION_MAIL_IDENTITY)
+        self.identity()?.extension::<SourceMailIdentity>(E_SOURCE_EXTENSION_MAIL_IDENTITY)
     }
 
     /// The name and address mail is sent from by default.
@@ -85,7 +92,6 @@ impl Account {
                 .as_ref()
                 .and_then(|i| i.address())
                 .map(|a| a.to_string())
-                .or_else(|| self.address.clone())
                 .unwrap_or_default(),
         }
     }
@@ -102,8 +108,8 @@ impl Account {
         if let Some(id) = self.identity_ext() {
             let text = crate::compose::format_addresses(aliases);
             id.set_aliases((!text.is_empty()).then_some(text.as_str()));
-            if let Some(source) = &self.identity
-                && let Err(e) = crate::offline::write_source(source)
+            if let Some(source) = self.identity()
+                && let Err(e) = crate::offline::write_source(&source)
             {
                 glib::g_warning!("salutations", "Cannot save aliases: {}", e);
             }
@@ -112,7 +118,7 @@ impl Account {
 
     /// The account's address and its aliases, lowercased.
     pub fn own_addresses(&self) -> Vec<String> {
-        let mut own: Vec<String> = self.address.iter().cloned().collect();
+        let mut own: Vec<String> = self.address().into_iter().collect();
         own.push(self.sender().email.to_ascii_lowercase());
         own.extend(self.aliases().into_iter().map(|a| a.email.to_ascii_lowercase()));
         own.sort();
@@ -125,8 +131,7 @@ impl Account {
     /// Submission extension.
     pub fn transport_uid(&self) -> Option<String> {
         let ext = self
-            .identity
-            .as_ref()?
+            .identity()?
             .extension::<edataserver::SourceExtension>(edataserver::E_SOURCE_EXTENSION_MAIL_SUBMISSION)?;
         ext.property::<Option<String>>("transport-uid").filter(|u| !u.is_empty())
     }
@@ -147,20 +152,11 @@ impl Account {
         {
             return None;
         }
-        let identity = ext.identity_uid().and_then(|uid| registry.ref_source(&uid));
-        let address = identity
-            .as_ref()
-            .and_then(|id| {
-                id.extension::<SourceMailIdentity>(E_SOURCE_EXTENSION_MAIL_IDENTITY)
-            })
-            .and_then(|id| id.address())
-            .map(|a| a.to_ascii_lowercase());
         Some(Self {
             uid: source.uid()?.into(),
             backend_name: backend_name.into(),
-            address,
             source,
-            identity,
+            registry: registry.clone(),
         })
     }
 }
@@ -177,8 +173,9 @@ pub fn mail_accounts(registry: &SourceRegistry) -> Vec<Account> {
     accounts
 }
 
-/// Calls `f` whenever a mail account source is added, removed, enabled,
-/// disabled, or changed. Signals arrive on the registry's main context.
+/// Calls `f` whenever a mail account or identity source is added, removed,
+/// enabled, disabled, or changed. Signals arrive on the registry's main
+/// context.
 pub fn watch_mail_accounts<F: Fn(&SourceRegistry) + Send + Sync + 'static>(
     registry: &SourceRegistry,
     f: F,
@@ -186,7 +183,7 @@ pub fn watch_mail_accounts<F: Fn(&SourceRegistry) + Send + Sync + 'static>(
     let f = std::sync::Arc::new(f);
     let filter = move |f: std::sync::Arc<F>| {
         move |registry: &SourceRegistry, source: &Source| {
-            if source.has_extension(E_SOURCE_EXTENSION_MAIL_ACCOUNT) {
+            if source.has_extension(E_SOURCE_EXTENSION_MAIL_ACCOUNT) || source.has_extension(E_SOURCE_EXTENSION_MAIL_IDENTITY) {
                 f(registry);
             }
         }

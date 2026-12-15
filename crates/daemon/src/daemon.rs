@@ -180,6 +180,14 @@ impl Daemon {
             engine::Event::Accounts => {
                 let infos: Vec<AccountInfo> = self.engine.accounts().iter().map(|a| self.account_info(a)).collect();
                 self.emit("accounts", infos.to_variant());
+                // The registry can add an account's identity after the account.
+                for a in self.engine.accounts() {
+                    let seen = self.labels(a.uid()).address.borrow().clone();
+                    if seen.is_some_and(|s| s != a.account.address()) {
+                        let this = self.clone();
+                        glib::spawn_future_local(async move { this.send_tree(&a).await });
+                    }
+                }
             }
             engine::Event::SyncState(uid) | engine::Event::Paused(uid) => {
                 if let Some(a) = self.engine.account(uid) {
