@@ -1902,10 +1902,11 @@ impl Window {
             let archive = ctl.eng.special().as_ref().and_then(|s| s.archive.clone());
             this.list.set_in_archive(archive.as_deref() == folder.full_name().as_deref());
             this.list.set_read_only(ctl.account.read_only_folder(&obj.full_name()));
+            let start = std::time::Instant::now();
             this.list.set_folder(Some(&folder), ctl.account.address());
             this.report_shown();
             this.update_filter();
-            crate::debug::log(&format!("{}: {} listed", ctl.account.uid, obj.full_name()));
+            crate::debug::log(&format!("{}: {} listed in {:.2} s", ctl.account.uid, obj.full_name(), start.elapsed().as_secs_f64()));
             if let Some(s) = folder.folder_summary() {
                 obj.set_unread(s.unread_count() as i32 - this.hidden_unread(&folder));
             }

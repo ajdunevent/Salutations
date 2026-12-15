@@ -696,8 +696,15 @@ impl Folder {
         if let Some(f) = folders().get(&key_of(account, name)) {
             return Ok(f.clone());
         }
+        let start = std::time::Instant::now();
         let v = call("open_folder", args((account.to_string(), name.to_string()))).await?;
-        opened(account, name, v)
+        let f = opened(account, name, v)?;
+        crate::debug::log(&format!(
+            "{account}: {name}: {} messages received in {:.2} s, summary included",
+            f.0.summary.lock().unwrap().uids.len(),
+            start.elapsed().as_secs_f64()
+        ));
+        Ok(f)
     }
 
     pub fn open_sync(account: &str, name: &str) -> Result<Folder, glib::Error> {

@@ -1,6 +1,6 @@
 [package]
 name = "salutations-daemon"
-version = "0.8.11"
+version = "0.8.12"
 description = "Salutations' background process: syncing, notifications and rules without GTK"
 license.workspace = true
 edition.workspace = true
@@ -15,7 +15,7 @@ path = "src/main.rs"
 salutations-core = { path = "../core" }
 cairo-rs = { version = "0.22", features = ["png"] }
 futures-channel = "0.3"
-gio = { version = "0.22", features = ["v2_70"] }
+gio = { version = "0.22", features = ["v2_72"] }
 glib = "0.22"
 
 [dev-dependencies]

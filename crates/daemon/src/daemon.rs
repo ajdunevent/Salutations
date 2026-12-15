@@ -307,7 +307,10 @@ impl Daemon {
         let this = self.clone();
         glib::spawn_future_local(async move {
             let guid = gio::dbus_generate_guid();
-            match gio::DBusConnection::new_future(&stream, Some(&guid), gio::DBusConnectionFlags::AUTHENTICATION_SERVER, None).await {
+            // Held until the object is registered; a call arriving first is
+            // answered "Object does not exist".
+            let flags = gio::DBusConnectionFlags::AUTHENTICATION_SERVER | gio::DBusConnectionFlags::DELAY_MESSAGE_PROCESSING;
+            match gio::DBusConnection::new_future(&stream, Some(&guid), flags, None).await {
                 Ok(conn) => this.serve(conn),
                 Err(e) => glib::g_warning!("salutations", "Cannot talk to the window: {}", e),
             }
@@ -347,6 +350,7 @@ impl Daemon {
         if let Err(e) = registered {
             glib::g_warning!("salutations", "Cannot serve the window: {}", e);
         }
+        conn.start_message_processing();
         *self.conn.borrow_mut() = Some(conn);
     }
 
@@ -669,10 +673,12 @@ impl Daemon {
             }
             "open_folder" => {
                 let (uid, name) = args!((String, String));
+                let start = std::time::Instant::now();
                 let f = self.folder(&uid, &name).await?;
                 let mut infos: Vec<Info> =
                     f.uids().iter().filter_map(|u| f.message_info(u)).filter_map(|i| Info::from_camel(&i)).collect();
                 self.decorate(&uid, &mut infos);
+                log(&format!("{uid}: {name}: summary of {} messages in {:.2} s", infos.len(), start.elapsed().as_secs_f64()));
                 let display = f.display_name().map(|s| s.to_string()).unwrap_or_else(|| name.clone());
                 Ok((display, infos).to_variant())
             }

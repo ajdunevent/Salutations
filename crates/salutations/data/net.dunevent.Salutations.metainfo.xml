@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.12" date="2026-12-15">
+      <description>
+        <p>The window no longer starts empty on slower devices, where it could ask the background process for its accounts before the background process was ready to answer.</p>
+      </description>
+    </release>
     <release version="0.8.11" date="2026-12-15">
       <description>
         <p>Previews made from downloaded messages appear in the list as the messages download, instead of all at once at the end, and a message whose download failed gets its preview after the next sync instead of the next start.</p>
