@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.7" date="2026-12-14">
+      <description>
+        <p>Previews made in the background, while checking messages for verified brand logos or running rules, now show in the list right away instead of after the next change to the message.</p>
+      </description>
+    </release>
     <release version="0.8.6" date="2026-12-14">
       <description>
         <p>Opening an account's settings no longer crashes the window on phones whose graphics go through libhybris.</p>

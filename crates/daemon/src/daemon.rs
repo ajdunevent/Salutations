@@ -722,19 +722,7 @@ impl Daemon {
             "message" => {
                 let (uid, name, u) = args!((String, String, String));
                 let f = self.folder(&uid, &name).await?;
-                let previewless = || f.message_info(&u).and_then(|i| Info::from_camel(&i)).filter(|i| i.preview.is_empty());
-                let had_none = previewless().is_some();
-                let found = f.message_future(&u, glib::ffi::G_PRIORITY_DEFAULT).await;
-                // Camel sets the preview without a folder change.
-                if had_none
-                    && previewless().is_none()
-                    && let Some(info) = f.message_info(&u).and_then(|i| Info::from_camel(&i))
-                {
-                    let mut changed = vec![info];
-                    self.decorate(&uid, &mut changed);
-                    let c = Changes { account: uid.clone(), folder: name.clone(), added: Vec::new(), changed, removed: Vec::new() };
-                    self.emit("changes", c.to_variant());
-                }
+                let found = self.noting_preview(&uid, &f, &u, f.message_future(&u, glib::ffi::G_PRIORITY_DEFAULT)).await;
                 match found? {
                     Some(msg) => Ok((true, glib::Variant::array_from_fixed_array(&mime_bytes(&msg)?)).to_variant()),
                     None => Ok((false, glib::Variant::array_from_fixed_array::<u8>(&[])).to_variant()),
@@ -884,7 +872,8 @@ impl Daemon {
             "cached_header" => {
                 let (uid, name, u, header) = args!((String, String, String, String));
                 let f = self.folder(&uid, &name).await?;
-                Ok(cached_header(&f, &u, &header).unwrap_or_default().to_variant())
+                let found = self.noting_preview(&uid, &f, &u, async { cached_header(&f, &u, &header) }).await;
+                Ok(found.unwrap_or_default().to_variant())
             }
             "folder_synced" => {
                 let (uid, name) = args!((String, String));
@@ -953,6 +942,28 @@ fn key_of(msg: &camel::MimeMessage) -> Option<MessageKey> {
         msg.date().0,
         msg.from().map(|a| a.format().map(|s| s.to_string()).unwrap_or_default()).unwrap_or_default(),
     ))
+}
+
+impl Daemon {
+    /// Runs `fetch`, which reads message `u` of `folder`, and sends the
+    /// window the message's change when it gained a preview meanwhile.
+    pub(crate) async fn noting_preview<T>(&self, account: &str, folder: &camel::Folder, u: &str, fetch: impl std::future::Future<Output = T>) -> T {
+        let previewless = || folder.message_info(u).and_then(|i| Info::from_camel(&i)).filter(|i| i.preview.is_empty());
+        let had_none = previewless().is_some();
+        let out = fetch.await;
+        // Camel sets the preview without a folder change.
+        if had_none
+            && previewless().is_none()
+            && let Some(info) = folder.message_info(u).and_then(|i| Info::from_camel(&i))
+            && let Some(name) = folder.full_name()
+        {
+            let mut changed = vec![info];
+            self.decorate(account, &mut changed);
+            let c = Changes { account: account.to_string(), folder: name.to_string(), added: Vec::new(), changed, removed: Vec::new() };
+            self.emit("changes", c.to_variant());
+        }
+        out
+    }
 }
 
 /// The first `name` header of message `uid` from the offline copy only.

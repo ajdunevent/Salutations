@@ -559,7 +559,7 @@ impl Daemon {
     }
 
     /// What the rules look at in one message.
-    async fn facts(&self, folder: &camel::Folder, uid: &str, headers: bool) -> Looked {
+    async fn facts(&self, account: &str, folder: &camel::Folder, uid: &str, headers: bool) -> Looked {
         const ATTACHMENTS: u32 = camel::MessageFlags::ATTACHMENTS.bits();
         let Some(info) = folder.message_info(uid) else { return Looked::Gone };
         let from = address_list(&info.from().unwrap_or_default());
@@ -586,7 +586,7 @@ impl Daemon {
             headers: Vec::new(),
         };
         if headers {
-            match folder.message_future(uid, glib::ffi::G_PRIORITY_DEFAULT).await {
+            match self.noting_preview(account, folder, uid, folder.message_future(uid, glib::ffi::G_PRIORITY_DEFAULT)).await {
                 Ok(Some(msg)) => facts.headers = salutations_core::render::headers(&msg),
                 Ok(None) => return Looked::Gone,
                 Err(e) => {
@@ -623,7 +623,7 @@ impl Daemon {
         let mut labelled: Vec<(String, Vec<String>)> = Vec::new();
         let mut matched = 0;
         for uid in uids {
-            let facts = match self.facts(folder, &uid, headers).await {
+            let facts = match self.facts(&acct.account.uid, folder, &uid, headers).await {
                 Looked::Gone => continue,
                 Looked::NoHeaders(_) if wait => {
                     waiting.push(uid);
