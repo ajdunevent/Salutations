@@ -211,6 +211,12 @@ impl Daemon {
                     self.emit("account", self.account_info(&a).to_variant());
                 }
             }
+            engine::Event::Previews { account, folder, infos } => {
+                let mut changed = infos.clone();
+                self.decorate(account, &mut changed);
+                let c = Changes { account: account.clone(), folder: folder.clone(), added: Vec::new(), changed, removed: Vec::new() };
+                self.emit("changes", c.to_variant());
+            }
             engine::Event::Synced(uid) => {
                 if let Some(a) = self.engine.account(uid) {
                     self.retry_waiting(&a);
@@ -377,6 +383,15 @@ impl Daemon {
 
     pub fn shutdown(&self) {
         self.notifier.withdraw_all();
+        // The process exits without freeing the folders, which is when
+        // Camel would save them, so previews set since would be lost.
+        for acct in self.engine.accounts() {
+            for folder in acct.store().map(|s| s.dup_opened_folders()).unwrap_or_default() {
+                if let Err(e) = folder.save_summary() {
+                    log(&format!("{}: cannot save {}: {}", acct.uid(), folder.full_name().unwrap_or_default(), e.message()));
+                }
+            }
+        }
     }
 
     fn account(&self, uid: &str) -> Result<Rc<AccountState>, glib::Error> {

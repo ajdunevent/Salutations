@@ -40,6 +40,22 @@ pub trait FolderExtManual: IsA<Folder> + 'static {
         }
     }
 
+    /// Writes changed message information in the folder summary to the
+    /// store's database. Camel otherwise saves it only after server work
+    /// or when the folder is freed.
+    #[doc(alias = "camel_folder_summary_save")]
+    fn save_summary(&self) -> Result<(), glib::Error> {
+        unsafe {
+            let summary = ffi::camel_folder_get_folder_summary(self.as_ref().to_glib_none().0);
+            if summary.is_null() {
+                return Ok(());
+            }
+            let mut error = std::ptr::null_mut();
+            ffi::camel_folder_summary_save(summary, &mut error);
+            if error.is_null() { Ok(()) } else { Err(from_glib_full(error)) }
+        }
+    }
+
     /// Writes the folder's persistent properties, such as its offline
     /// sync choice, to its state file.
     fn save_state(&self) {

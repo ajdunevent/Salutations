@@ -7,6 +7,8 @@
 //! INBOX is always on. The age window is Camel's limit-by-age, limit-unit,
 //! and limit-value, kept in the source's backend extension.
 
+use std::collections::HashSet;
+
 use camel::prelude::*;
 use edataserver::prelude::*;
 use edataserver::{Source, SourceCamel, SourceRegistry};
@@ -343,6 +345,42 @@ pub fn clear_folder(folder: &camel::Folder) {
 /// Deletes the cached bodies of messages sent before `cutoff`, or only of
 /// those sent in `[since, cutoff)` when the earlier range was handled
 /// already. Returns how many files were removed. Blocks.
+static TRIED: std::sync::LazyLock<std::sync::Mutex<HashSet<(String, String)>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// Gives messages without a preview one from their offline copy, as
+/// Camel does only when a message is opened, and returns their UIDs. Each
+/// message is tried once a session. Blocks.
+pub fn make_previews(folder: &camel::Folder) -> Vec<crate::ipc::Info> {
+    let name = folder.full_name().map(|n| n.to_string()).unwrap_or_default();
+    let store = folder.parent_store().and_then(|s| s.uid()).map(|u| u.to_string()).unwrap_or_default();
+    let mut made = Vec::new();
+    for uid in folder.uids() {
+        let uid = uid.to_string();
+        let Some(info) = folder.message_info(&uid) else { continue };
+        if info.preview().is_some_and(|p| !p.is_empty()) {
+            continue;
+        }
+        if !TRIED.lock().expect("not poisoned").insert((format!("{store}/{name}"), uid.clone())) {
+            continue;
+        }
+        let msg: Option<camel::MimeMessage> = unsafe {
+            from_glib_full(camel::ffi::camel_folder_get_message_cached(
+                folder.to_glib_none().0,
+                uid.to_glib_none().0,
+                std::ptr::null_mut(),
+            ))
+        };
+        if msg.is_some()
+            && info.preview().is_some_and(|p| !p.is_empty())
+            && let Some(info) = crate::ipc::Info::from_camel(&info)
+        {
+            made.push(info);
+        }
+    }
+    made
+}
+
 pub fn prune(folder: &camel::Folder, cutoff: i64, since: Option<i64>) -> usize {
     let Some(dir) = cache_dir(folder) else { return 0 };
     if !dir.exists() {

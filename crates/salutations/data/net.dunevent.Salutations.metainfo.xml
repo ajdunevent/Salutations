@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.10" date="2026-12-15">
+      <description>
+        <p>Messages downloaded for offline use get previews in the list even when the server doesn't provide them, as with Proton Mail Bridge and Pont, and previews are kept when Salutations quits.</p>
+      </description>
+    </release>
     <release version="0.8.9" date="2026-12-15">
       <description>
         <p>An account added while Salutations is running gets its address, aliases, and signature at once, instead of after Salutations is reopened, so a Proton Mail account added that way is shown with its labels.</p>

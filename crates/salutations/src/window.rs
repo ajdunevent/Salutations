@@ -1624,7 +1624,7 @@ impl Window {
                     }
                 }
                 engine::Event::Paused(_) => this.update_pause_banner(),
-                engine::Event::InboxReady(_) | engine::Event::Synced(_) => {}
+                engine::Event::InboxReady(_) | engine::Event::Synced(_) | engine::Event::Previews { .. } => {}
             }
         });
         // At startup each cached tree waits until the folder it opens is

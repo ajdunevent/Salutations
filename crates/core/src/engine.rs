@@ -52,6 +52,8 @@ pub enum Event {
     InboxReady(String),
     /// A sync finished without error.
     Synced(String),
+    /// Messages were given previews from their offline copies.
+    Previews { account: String, folder: String, infos: Vec<crate::ipc::Info> },
 }
 
 pub struct AccountState {
@@ -579,7 +581,7 @@ impl Engine {
         glib::spawn_future_local(async move {
             let s = store.clone();
             let result = gio::spawn_blocking(move || {
-                let Some(o) = s.dynamic_cast_ref::<camel::OfflineStore>() else { return (HashSet::new(), 0, 0) };
+                let Some(o) = s.dynamic_cast_ref::<camel::OfflineStore>() else { return (HashSet::new(), 0, 0, Vec::new()) };
                 let folders = o.dup_downsync_folders();
                 let names: HashSet<String> =
                     folders.iter().filter_map(|f| f.full_name().map(|n| n.to_string())).collect();
@@ -598,6 +600,11 @@ impl Engine {
                         pruned += offline::prune(f, c, since);
                     }
                 }
+                let previews: Vec<(String, Vec<crate::ipc::Info>)> = folders
+                    .iter()
+                    .filter_map(|f| Some((f.full_name()?.to_string(), offline::make_previews(f))))
+                    .filter(|(_, infos)| !infos.is_empty())
+                    .collect();
                 let mut cleared = 0;
                 for name in previous.difference(&names) {
                     if let Ok(Some(f)) = s.folder_sync(name, camel::StoreGetFolderFlags::empty(), None::<&gio::Cancellable>) {
@@ -605,11 +612,15 @@ impl Engine {
                         cleared += 1;
                     }
                 }
-                (names, pruned, cleared)
+                (names, pruned, cleared, previews)
             })
             .await;
             acct.maintaining.set(false);
-            if let Ok((names, pruned, cleared)) = result {
+            if let Ok((names, pruned, cleared, previews)) = result {
+                for (folder, infos) in previews {
+                    log(&format!("{}: {} previews made in {folder}", acct.account.uid, infos.len()));
+                    this.emit(Event::Previews { account: acct.account.uid.clone(), folder, infos });
+                }
                 log(&format!(
                     "{}: offline maintenance: {} folders kept, {pruned} bodies pruned, {cleared} folders cleared",
                     acct.account.uid,
