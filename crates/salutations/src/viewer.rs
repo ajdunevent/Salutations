@@ -1523,7 +1523,7 @@ impl Viewer {
         }
         match uri.strip_prefix(links::SCHEME).and_then(|r| r.strip_prefix(':')) {
             Some(n) => self.links.borrow().get(n.parse::<usize>().ok()?).cloned(),
-            None => Some(Link { href: uri.to_string(), text: String::new() }),
+            None => Some(Link { href: uri.to_string(), text: String::new(), checked: false }),
         }
     }
 
@@ -1542,7 +1542,7 @@ impl Viewer {
         let settings = Settings::get();
         let tracking = links::tracking(&link.href);
         let shown = links::mismatch(link);
-        if shown.is_none() && !settings.confirm_links {
+        if shown.is_none() && !settings.confirm_links && link.checked {
             let strip = settings.remove_tracking && !tracking.is_empty();
             self.launch(&if strip { tracking.cleaned() } else { link.href.clone() });
             return;
@@ -1555,6 +1555,7 @@ impl Viewer {
                 "Link doesn’t go where it says",
                 format!("The link text shows <b>{}</b>, but the link opens\n\n", glib::markup_escape_text(shown)),
             ),
+            None if !link.checked => ("Open link?", "This link’s text could not be compared with where it opens.\n\n".to_string()),
             None => ("Open link?", String::new()),
         };
         let body = {

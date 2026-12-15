@@ -15,14 +15,15 @@ pub struct Link {
     /// Visible text with tags removed, entities decoded, and whitespace
     /// collapsed; empty for an image-only link.
     pub text: String,
+    /// Found by [`rewrite`]; otherwise `text` is unknown.
+    pub checked: bool,
 }
 
-static ANCHOR: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?is)<a\b([^>]*)>(.*?)</a\s*>").expect("valid anchor pattern"));
-static HREF: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).expect("valid href pattern")
+static ANCHOR: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?is)<a\b((?:[^>"']|"[^"]*"|'[^']*')*)>(.*?)</a\s*>"#).expect("valid anchor pattern")
 });
-static TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)<[^>]*>").expect("valid tag pattern"));
+static TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"(?s)<(?:[^>"']|"[^"]*"|'[^']*')*>"#).expect("valid tag pattern"));
 static URL_TEXT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^(?:https?://)?(?:[^@/\s]+@)?((?:[a-z0-9-]+\.)+[a-z]{2,63})\.?(?::\d+)?(?:[/?#]\S*)?$")
         .expect("valid URL text pattern")
@@ -34,10 +35,9 @@ pub fn rewrite(html: &str) -> (String, Vec<Link>) {
     let mut links = Vec::new();
     let out = ANCHOR.replace_all(html, |c: &regex::Captures| {
         let (attrs, inner) = (&c[1], &c[2]);
-        let Some(h) = HREF.captures(attrs) else {
+        let Some((span, raw)) = href_attr(attrs) else {
             return c[0].to_string();
         };
-        let raw = h.get(1).or(h.get(2)).or(h.get(3)).map_or("", |m| m.as_str());
         let href = decode_entities(raw).trim().to_string();
         if href.is_empty() || href.starts_with('#') {
             return c[0].to_string();
@@ -45,12 +45,60 @@ pub fn rewrite(html: &str) -> (String, Vec<Link>) {
         let text = decode_entities(&TAG.replace_all(inner, " "));
         let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let n = links.len();
-        links.push(Link { href, text });
-        let whole = h.get(0).expect("whole match");
-        let attrs = format!("{}href=\"{SCHEME}:{n}\"{}", &attrs[..whole.start()], &attrs[whole.end()..]);
+        links.push(Link { href, text, checked: true });
+        let attrs = format!("{}href=\"{SCHEME}:{n}\"{}", &attrs[..span.start], &attrs[span.end..]);
         format!("<a{attrs}>{inner}</a>")
     });
     (out.into_owned(), links)
+}
+
+/// The first `href` attribute among `attrs`: its span, name to value, and
+/// its value. Read as HTML reads attributes, so a name inside another
+/// attribute's value or a `data-href` does not count.
+fn href_attr(attrs: &str) -> Option<(std::ops::Range<usize>, &str)> {
+    let b = attrs.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && !matches!(b[i], b'=' | b'/') {
+            i += 1;
+        }
+        let name = &attrs[name_start..i];
+        if name.is_empty() {
+            return None;
+        }
+        let mut j = i;
+        while j < b.len() && b[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        let mut value = None;
+        if j < b.len() && b[j] == b'=' {
+            j += 1;
+            while j < b.len() && b[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let (start, end, next) = match b.get(j) {
+                Some(&q @ (b'"' | b'\'')) => {
+                    let close = j + 1 + attrs[j + 1..].find(q as char)?;
+                    (j + 1, close, close + 1)
+                }
+                _ => {
+                    let end = attrs[j..].find(|c: char| c.is_ascii_whitespace()).map_or(b.len(), |k| j + k);
+                    (j, end, end)
+                }
+            };
+            value = Some((start, end));
+            i = next;
+        }
+        if name.eq_ignore_ascii_case("href") {
+            let (start, end) = value?;
+            return Some((name_start..i, &attrs[start..end]));
+        }
+    }
+    None
 }
 
 pub(crate) fn decode_entities(s: &str) -> String {
@@ -370,18 +418,32 @@ mod tests {
         assert_eq!(
             links,
             vec![
-                Link { href: "https://x.example/a?b=1&c=2".into(), text: "Read more".into() },
-                Link { href: "https://y.example".into(), text: "y".into() },
+                Link { href: "https://x.example/a?b=1&c=2".into(), text: "Read more".into(), checked: true },
+                Link { href: "https://y.example".into(), text: "y".into(), checked: true },
             ]
         );
         assert!(html.contains(r#"<a class="b" href="x-salutations-link:0">Read <b>more</b></a>"#));
         assert!(html.contains(r##"<a href='#top'>top</a>"##));
         assert!(html.contains(r#"<a href="x-salutations-link:1">y</a>"#));
+        // The reporter's three ways past the old pattern.
+        let (html, links) = rewrite(r#"<a title=">" href="https://e.example">www.b.example</a>"#);
+        assert_eq!((links[0].href.as_str(), links[0].text.as_str()), ("https://e.example", "www.b.example"));
+        assert_eq!(html, r#"<a title=">" href="x-salutations-link:0">www.b.example</a>"#);
+        let (html, links) = rewrite(r#"<a data-href="https://b.example" href="https://e.example">b</a>"#);
+        assert_eq!(links[0].href, "https://e.example");
+        assert_eq!(html, r#"<a data-href="https://b.example" href="x-salutations-link:0">b</a>"#);
+        let (html, links) = rewrite(r#"<a title="x href=https://b.example" href=https://e.example>b</a>"#);
+        assert_eq!(links[0].href, "https://e.example");
+        assert!(html.ends_with(r#"href="x-salutations-link:0">b</a>"#), "{html}");
+        let (_, links) = rewrite(r#"<a data-href="https://e.example">b</a>"#);
+        assert!(links.is_empty());
+        let (_, links) = rewrite(r#"<a href="https://e.example">www.<span title=">">b.example</span></a>"#);
+        assert_eq!(links[0].text, "www. b.example");
     }
 
     #[test]
     fn mismatches() {
-        let link = |href: &str, text: &str| Link { href: href.into(), text: text.into() };
+        let link = |href: &str, text: &str| Link { href: href.into(), text: text.into(), checked: true };
         assert_eq!(
             mismatch(&link("https://evil.example/login", "https://www.chase.com")),
             Some("www.chase.com".into())
