@@ -450,6 +450,18 @@ fn plain_to_html(text: &str) -> String {
     out
 }
 
+/// `body_html` with the unsigned text around a clearsigned block, each
+/// part marked as not signed.
+pub fn with_unsigned(body_html: &str, before: &str, after: &str) -> String {
+    let section = |t: &str| {
+        if t.trim().is_empty() {
+            return String::new();
+        }
+        format!("<div class=\"salutations-unsigned\"><p class=\"salutations-unsigned-caption\">Not signed</p>{}</div>", plain_to_html(t))
+    };
+    format!("{}{body_html}{}", section(before), section(after))
+}
+
 static BLOCKQUOTE_TAG: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)<(/?)blockquote\b[^>]*>").expect("valid blockquote pattern"));
 
@@ -676,6 +688,16 @@ mod tests {
         let short = plain_to_html("Yes\n> a\n> b");
         assert!(!short.contains("<details"));
         assert!(short.contains("<pre class=\"salutations-plain quoted\">&gt; a\n&gt; b</pre>"));
+    }
+
+    #[test]
+    fn unsigned_sections() {
+        let html = with_unsigned("<pre>signed</pre>", "Pay <X>", "");
+        assert_eq!(
+            html,
+            "<div class=\"salutations-unsigned\"><p class=\"salutations-unsigned-caption\">Not signed</p><pre class=\"salutations-plain\">Pay &lt;X&gt;</pre></div><pre>signed</pre>"
+        );
+        assert_eq!(with_unsigned("<pre>s</pre>", " \n", "\n").as_str(), "<pre>s</pre>");
     }
 
     #[test]

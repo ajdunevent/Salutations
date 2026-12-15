@@ -187,7 +187,7 @@ impl Window {
 
     fn compose_reply(self: &Rc<Self>, all: bool, format: Option<Format>) {
         let Some((account, folder, uid, msg)) = self.shown_original() else { return };
-        let orig = Original::from_parts(&msg, self.viewer.body().as_ref());
+        let orig = Original::from_parts(&msg, self.viewer.quoted_body().as_ref());
         let prefs = Settings::get().compose_for(&account.account.uid);
         let encrypted = self.viewer.protection().is_some_and(|p| p.encrypted);
         let (to, cc) = compose::reply_recipients(&orig, all, &account.account.own_addresses());
@@ -223,7 +223,7 @@ impl Window {
 
     fn compose_forward(self: &Rc<Self>, attach: bool) {
         let Some((account, folder, uid, msg)) = self.shown_original() else { return };
-        let body = self.viewer.body();
+        let body = self.viewer.quoted_body();
         let orig = Original::from_parts(&msg, body.as_ref());
         let prefs = Settings::get().compose_for(&account.account.uid);
         let mut out = Outgoing {

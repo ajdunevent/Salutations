@@ -504,9 +504,17 @@ pub struct Protection {
     /// Decryption failed; the message cannot be shown.
     pub decrypt_error: Option<String>,
     pub signature: Option<Signature>,
-    /// The message has text outside its clearsigned block, which the
-    /// signature does not cover and which is left out.
-    pub unsigned_text: bool,
+    /// Text outside the clearsigned block, which the signature does not
+    /// cover: shown only on request.
+    pub unsigned: Option<Unsigned>,
+}
+
+/// The text before and after a clearsigned block; a later block counts
+/// as text after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unsigned {
+    pub before: String,
+    pub after: String,
 }
 
 #[derive(Debug, Clone)]
@@ -825,13 +833,25 @@ fn inline_sync(ctx: &GpgContext, part: &MimePart) -> Option<(MimePart, Protectio
             return Some((shown, prot));
         };
         MimePartExt::set_content(&shown, block.text.as_bytes(), Some("text/plain; charset=utf-8"));
-        prot.unsigned_text = block.surrounded;
+        prot.unsigned = block.unsigned;
         prot.signature = Some(match ctx.verify_sync(&wrap(&block.armor, "application/x-inlinepgp-signed")) {
             Ok(v) => signature_of(&v)?,
             Err(e) => Signature::failed(e.message()),
         });
         Some((shown, prot))
     }
+}
+
+/// The text of `body` with the unsigned text around it.
+pub fn with_unsigned(body: &MimePart, u: &Unsigned) -> MimePart {
+    let text = [u.before.as_str(), &crate::render::plain_text(body), u.after.as_str()]
+        .into_iter()
+        .filter(|t| !t.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    let part = MimePart::new();
+    MimePartExt::set_content(&part, text.as_bytes(), Some("text/plain; charset=utf-8"));
+    part
 }
 
 /// The first clearsigned block of a text.
@@ -841,8 +861,8 @@ struct Clearsigned {
     armor: String,
     /// The signed text without dash-escaping.
     text: String,
-    /// There is text before or after the block.
-    surrounded: bool,
+    /// Text before or after the block, when there is any.
+    unsigned: Option<Unsigned>,
 }
 
 /// Reads the first clearsigned block as strictly as gpg does, so that the
@@ -876,7 +896,10 @@ fn clearsigned(text: &str) -> Option<Clearsigned> {
     Some(Clearsigned {
         armor: format!("{}\n", lines[begin..=end].join("\n")),
         text: signed.join("\n"),
-        surrounded: lines[..begin].iter().chain(&lines[end + 1..]).any(|l| !l.trim().is_empty()),
+        unsigned: lines[..begin].iter().chain(&lines[end + 1..]).any(|l| !l.trim().is_empty()).then(|| {
+            let join = |l: &[&str]| l.iter().map(|l| l.trim_end_matches('\r')).collect::<Vec<_>>().join("\n").trim_matches('\n').to_string();
+            Unsigned { before: join(&lines[..begin]), after: join(&lines[end + 1..]) }
+        }),
     })
 }
 
@@ -1111,11 +1134,12 @@ mod tests {
     fn clearsigned_blocks() {
         let block = "-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA512\n\nHi\n- - dash\n-----BEGIN PGP SIGNATURE-----\n\nabc\n-----END PGP SIGNATURE-----";
         let c = clearsigned(block).expect("a block");
-        assert_eq!((c.text.as_str(), c.surrounded), ("Hi\n- dash", false));
+        assert_eq!((c.text.as_str(), c.unsigned), ("Hi\n- dash", None));
         assert_eq!(clearsigned(&block.replace('\n', "\r\n")).expect("a block").text, "Hi\n- dash");
         // Text around the block, and a second block, are not signed text.
         let c = clearsigned(&format!("Pay X\n{block}\nand Y\n{block}\n")).expect("a block");
-        assert_eq!((c.text.as_str(), c.surrounded), ("Hi\n- dash", true));
+        assert_eq!(c.text, "Hi\n- dash");
+        assert_eq!(c.unsigned, Some(Unsigned { before: "Pay X".into(), after: format!("and Y\n{block}") }));
         assert_eq!(c.armor, format!("{block}\n"));
         // What gpg would read differently is not read at all.
         for bad in [

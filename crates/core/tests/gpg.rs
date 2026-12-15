@@ -157,7 +157,7 @@ fn clearsigned_shows_only_signed_text() {
     let ctx = crypto::context_with(None);
     let check = |body: &str| {
         let (shown, prot) = crypto::unprotect_sync(&ctx, &plain(body)).expect("protected");
-        (salutations_core::render::reply_text_of(&shown), prot.signature.expect("a signature").status, prot.unsigned_text)
+        (salutations_core::render::reply_text_of(&shown), prot.signature.expect("a signature").status, prot.unsigned.is_some())
     };
     let good = |s: &SignStatus| matches!(s, SignStatus::Good | SignStatus::Unknown);
 

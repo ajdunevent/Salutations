@@ -145,6 +145,7 @@ struct Shown {
     /// The decrypted or verified content shown in place of the message's.
     body: Option<camel::MimePart>,
     attachments: Vec<salutations_core::compose::Attachment>,
+    reveal_unsigned: bool,
 }
 
 /// Carries a message to the decrypting thread and back; only one thread
@@ -214,6 +215,10 @@ pub struct Viewer {
     crypto_banner: gtk::Grid,
     crypto_icon: gtk::Image,
     crypto_text: gtk::Label,
+    /// Text around a clearsigned block, with Show and Hide.
+    unsigned_banner: gtk::Grid,
+    unsigned_text: gtk::Label,
+    unsigned_toggle: gtk::Button,
     /// Offers a key the message carries.
     key_banner: gtk::Box,
     key_text: gtk::Label,
@@ -492,6 +497,19 @@ impl Viewer {
         add(&crypto_banner, &crypto_text);
         crypto_banner.set_visible(false);
 
+        let unsigned_banner = banner_grid();
+        unsigned_banner.add_css_class("crypto-banner");
+        unsigned_banner.add_css_class("warning");
+        add(&unsigned_banner, &gtk::Image::from_icon_name("dialog-warning-symbolic"));
+        let unsigned_text = gtk::Label::new(None);
+        unsigned_text.set_hexpand(true);
+        unsigned_text.set_xalign(0.0);
+        wrap(&unsigned_text);
+        add(&unsigned_banner, &unsigned_text);
+        let unsigned_toggle = gtk::Button::with_label("Show");
+        add(&unsigned_banner, &unsigned_toggle);
+        unsigned_banner.set_visible(false);
+
         let key_banner = gtk::Box::new(gtk::Orientation::Horizontal, 12);
         key_banner.add_css_class("remote-banner");
         key_banner.append(&gtk::Image::from_icon_name("salutations-key-symbolic"));
@@ -592,6 +610,7 @@ impl Viewer {
         content.append(&head);
         content.append(&attach_rev);
         content.append(&crypto_rev);
+        content.append(&unsigned_banner);
         content.append(&verify_banner);
         content.append(&key_rev);
         content.append(&remote_rev);
@@ -672,6 +691,9 @@ impl Viewer {
             crypto_banner,
             crypto_icon,
             crypto_text,
+            unsigned_banner,
+            unsigned_text,
+            unsigned_toggle,
             key_banner,
             key_text,
             key_accept,
@@ -692,6 +714,14 @@ impl Viewer {
         for (which, l) in [&this.from, &this.to, &this.cc].into_iter().enumerate() {
             this.contact_links(l, which);
         }
+        let weak = Rc::downgrade(&this);
+        this.unsigned_toggle.connect_clicked(move |_| {
+            let Some(this) = weak.upgrade() else { return };
+            if let Some(s) = this.shown.borrow_mut().as_mut() {
+                s.reveal_unsigned = !s.reveal_unsigned;
+            }
+            this.display();
+        });
         let tap = gtk::GestureClick::new();
         let weak = Rc::downgrade(&this);
         tap.connect_released(move |_, _, _, _| {
@@ -956,6 +986,7 @@ impl Viewer {
                         protection,
                         body,
                         attachments,
+                        reveal_unsigned: false,
                     });
                     this.display();
                     let cb = this.on_shown.borrow().clone();
@@ -981,6 +1012,14 @@ impl Viewer {
         let r = &s.rendered;
         self.subject.set_text(if r.subject.is_empty() { "(No subject)" } else { &r.subject });
         self.show_protection(s.protection.as_ref());
+        let unsigned = s.protection.as_ref().and_then(|p| p.unsigned.as_ref());
+        self.unsigned_banner.set_visible(unsigned.is_some());
+        self.unsigned_text.set_text(if s.reveal_unsigned {
+            "Part of this message isn't signed."
+        } else {
+            "Part of this message isn't signed, so it's hidden."
+        });
+        self.unsigned_toggle.set_label(if s.reveal_unsigned { "Hide" } else { "Show" });
         let sender = r.from.first();
         match sender {
             Some(a) => {
@@ -1075,7 +1114,11 @@ impl Viewer {
         STRIP_FAILED.set((false, false));
         self.loosen.set_visible(false);
         self.show_remote_extra();
-        let body = if allowed && r.has_remote { remote::rewrite(&r.body_html) } else { r.body_html.clone() };
+        let body = match unsigned {
+            Some(u) if s.reveal_unsigned => render::with_unsigned(&r.body_html, &u.before, &u.after),
+            _ => r.body_html.clone(),
+        };
+        let body = if allowed && r.has_remote { remote::rewrite(&body) } else { body };
         let (body, found) = links::rewrite(&links::linkify(&body));
         *self.links.borrow_mut() = found;
         let body = with_print_header(&body, &print_header(r, &date, &s.attachments));
@@ -1146,11 +1189,6 @@ impl Viewer {
                     return;
                 }
             }
-        };
-        let text = if p.unsigned_text {
-            format!("{text}. The message also has text that is not signed, which is not shown.")
-        } else {
-            text
         };
         self.crypto_icon.set_icon_name(Some(icon));
         self.crypto_text.set_label(&text);
@@ -1391,6 +1429,18 @@ impl Viewer {
     /// The decrypted or verified content shown in place of the message's.
     pub fn body(&self) -> Option<camel::MimePart> {
         self.shown.borrow().as_ref().and_then(|s| s.body.clone())
+    }
+
+    /// [`Self::body`] with the unsigned text around it while that is shown,
+    /// for replies and forwards.
+    pub fn quoted_body(&self) -> Option<camel::MimePart> {
+        let shown = self.shown.borrow();
+        let s = shown.as_ref()?;
+        let body = s.body.clone()?;
+        let Some(u) = s.protection.as_ref().and_then(|p| p.unsigned.as_ref()).filter(|_| s.reveal_unsigned) else {
+            return Some(body);
+        };
+        Some(crypto::with_unsigned(&body, u))
     }
 
     /// Offers a key with a banner; `accept` runs on its button, which says
@@ -1986,6 +2036,11 @@ fn page_style(widget: &impl IsA<gtk::Widget>, r: &Rendered) -> String {
          details.salutations-quote:not([open])>summary .hide{display:none;}\
          pre.quoted{opacity:0.75;border-left:3px solid rgba(127,127,127,0.4);padding-left:8px;}",
     );
+    let error = if dark { "#ff7b63" } else { "#c01c28" };
+    css.push_str(&format!(
+        ".salutations-unsigned{{border-left:3px solid {error};padding-left:10px;margin:8px 0;}}\
+         .salutations-unsigned-caption{{margin:0 0 4px;font-family:sans-serif;font-size:0.85em;font-weight:bold;color:{error};}}"
+    ));
     // The headers block appears only on paper; theme colours are dropped
     // there so a dark theme does not print a dark page.
     css.push_str(
