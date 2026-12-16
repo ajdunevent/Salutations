@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.13" date="2026-12-15">
+      <description>
+        <p>Scrolling the message list is smooth on slower devices, and swipes are no longer taken for taps. Rows are now built only as they come on screen.</p>
+      </description>
+    </release>
     <release version="0.8.12" date="2026-12-15">
       <description>
         <p>The window no longer starts empty on slower devices, where it could ask the background process for its accounts before the background process was ready to answer.</p>

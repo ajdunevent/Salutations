@@ -2,7 +2,7 @@ use std::cell::{Cell, OnceCell};
 
 use gtk::{glib, prelude::*, subclass::prelude::*};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowKind {
     /// A message that is not part of a multi-message thread.
     Single,

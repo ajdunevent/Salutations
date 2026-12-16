@@ -107,6 +107,8 @@ pub struct MessageList {
     /// Bound row widgets, for keeping a row's screen position while rows
     /// above it are removed.
     rows: RefCell<HashMap<MessageObject, (glib::WeakRef<gtk::Widget>, glib::SignalHandlerId)>>,
+    /// Row heights by shape, for placeholders.
+    heights: Rc<RefCell<HashMap<Shape, i32>>>,
     on_open: RefCell<Option<OpenHandler>>,
     on_activate: RefCell<Option<Rc<dyn Fn()>>>,
     /// Selection mode: rows show checkboxes and clicks check messages.
@@ -282,6 +284,7 @@ impl MessageList {
             key_nav: Cell::new(false),
             compact: Cell::new(false),
             rows: RefCell::new(HashMap::new()),
+            heights: Rc::default(),
             on_open: RefCell::new(None),
             on_activate: RefCell::new(None),
             select_mode: Cell::new(false),
@@ -304,6 +307,12 @@ impl MessageList {
             kept: RefCell::new(HashSet::new()),
         });
         this.view.set_factory(Some(&this.factory()));
+        if let Some(settings) = gtk::Settings::default() {
+            for property in ["gtk-font-name", "gtk-xft-dpi"] {
+                let heights = this.heights.clone();
+                settings.connect_notify_local(Some(property), move |_, _| heights.borrow_mut().clear());
+            }
+        }
         // Rows are rebuilt so their times follow a 12/24-hour switch.
         let weak = Rc::downgrade(&this);
         crate::clock::connect_changed(move || {
@@ -498,7 +507,7 @@ impl MessageList {
 
     fn apply_note(&self, row: &MessageObject, holder: &gtk::Widget) {
         let note = row.data().uid.as_ref().and_then(|u| self.notes.borrow().get(u).cloned());
-        let Some(widget) = holder.first_child() else { return };
+        let Some(widget) = holder_row(holder) else { return };
         let mut stack = vec![widget.clone()];
         while let Some(w) = stack.pop() {
             if w.has_css_class("preview")
@@ -1559,6 +1568,15 @@ impl MessageList {
             let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
             let holder = crate::row_holder::RowHolder::new();
             holder.add_overlay(&quick_actions(weak.clone(), item, &holder));
+            let (fill_list, fill_item) = (weak.clone(), item.downgrade());
+            holder.connect_fill(move |holder| {
+                let (Some(this), Some(row)) =
+                    (fill_list.upgrade(), fill_item.upgrade().and_then(|i| i.item()).and_downcast::<MessageObject>())
+                else {
+                    return;
+                };
+                this.fill(&row, holder);
+            });
             // Capture phase, so a claimed press never reaches the list's handler
             // and moves the selection.
             let click = gtk::GestureClick::new();
@@ -1657,22 +1675,19 @@ impl MessageList {
             let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
             let Some(row) = item.item().and_downcast::<MessageObject>() else { return };
             let holder = item.child().and_downcast::<crate::row_holder::RowHolder>().expect("row holder");
-            let widget = row_widget(&row);
-            if let Some(check) = widget.first_child().filter(|c| c.has_css_class("row-check")) {
-                check.set_visible(weak.upgrade().is_some_and(|t| t.select_mode.get()));
+            let Some(this) = weak.upgrade() else { return };
+            let height = this.heights.borrow().get(&Shape::of(&row)).copied();
+            match height {
+                Some(h) => holder.set_placeholder(h),
+                None => this.fill(&row, &holder),
             }
-            holder.set_child(Some(&widget));
-            if let Some(this) = weak.upgrade() {
-                this.apply_note(&row, holder.upcast_ref());
-                this.check_verification(&row, &widget);
-            }
-            let w = widget.downgrade();
+            let h = holder.downgrade();
             let handler = row.connect_unread_notify(move |r| {
-                if let Some(w) = w.upgrade() {
+                if let Some(w) = h.upgrade().and_then(|h| h.row()) {
                     set_unread_class(&w, r.unread());
                 }
             });
-            if let Some(this) = weak.upgrade() {
+            {
                 let old = this
                     .rows
                     .borrow_mut()
@@ -1692,6 +1707,40 @@ impl MessageList {
             }
         });
         factory
+    }
+
+    /// Makes `row`'s widgets in `holder` and records its shape's height.
+    fn fill(self: &Rc<Self>, row: &MessageObject, holder: &crate::row_holder::RowHolder) {
+        let widget = row_widget(row);
+        if let Some(check) = widget.first_child().filter(|c| c.has_css_class("row-check")) {
+            check.set_visible(self.select_mode.get());
+        }
+        holder.set_child(Some(&widget));
+        self.apply_note(row, holder.upcast_ref());
+        self.check_verification(row, &widget);
+        let (min, nat, _, _) = holder.measure(gtk::Orientation::Vertical, -1);
+        self.heights.borrow_mut().insert(Shape::of(row), min.max(nat));
+    }
+}
+
+/// What a row's height depends on.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Shape {
+    kind: RowKind,
+    avatars: usize,
+    location: bool,
+    labels: bool,
+}
+
+impl Shape {
+    fn of(row: &MessageObject) -> Self {
+        let d = row.data();
+        Shape {
+            kind: d.kind,
+            avatars: if d.kind == RowKind::Summary { d.participants.len().min(STACK_MAX) } else { 1 },
+            location: d.location.is_some(),
+            labels: !d.labels.is_empty(),
+        }
     }
 }
 
@@ -2055,7 +2104,12 @@ pub fn avatar_stack(people: &[Person], logos: &[Option<String>]) -> gtk::Widget 
 
 /// The selection checkbox inside a row holder.
 fn row_check(holder: &gtk::Widget) -> Option<gtk::Widget> {
-    holder.first_child()?.first_child().filter(|c| c.has_css_class("row-check"))
+    holder_row(holder)?.first_child().filter(|c| c.has_css_class("row-check"))
+}
+
+/// The row inside a row holder; None while it is a placeholder.
+fn holder_row(holder: &gtk::Widget) -> Option<gtk::Widget> {
+    holder.downcast_ref::<crate::row_holder::RowHolder>()?.row()
 }
 
 pub fn row_widget(row: &MessageObject) -> gtk::Widget {

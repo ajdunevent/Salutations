@@ -14,12 +14,17 @@ const FADE: f32 = 32.0;
 mod imp {
     use super::*;
 
+    pub type Fill = Box<dyn Fn(&super::RowHolder)>;
+
     #[derive(Default)]
     pub struct RowHolder {
         /// The row, first among the children; the buttons come after it.
         pub main: RefCell<Option<gtk::Widget>>,
         /// The buttons' width and height while they show.
         pub covered: Cell<Option<(f32, f32)>>,
+        /// No row yet; it is made when the holder first comes on screen.
+        pub pending: Cell<bool>,
+        pub on_fill: RefCell<Option<Fill>>,
     }
 
     #[glib::object_subclass]
@@ -27,10 +32,6 @@ mod imp {
         const NAME: &'static str = "SalutationsRowHolder";
         type Type = super::RowHolder;
         type ParentType = gtk::Widget;
-
-        fn class_init(klass: &mut Self::Class) {
-            klass.set_layout_manager_type::<gtk::BinLayout>();
-        }
     }
 
     impl ObjectImpl for RowHolder {
@@ -42,6 +43,38 @@ mod imp {
     }
 
     impl WidgetImpl for RowHolder {
+        fn measure(&self, orientation: gtk::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            let (mut min, mut nat) = (0, 0);
+            let mut c = self.obj().first_child();
+            while let Some(child) = c {
+                if child.should_layout() {
+                    let (m, n, _, _) = child.measure(orientation, for_size);
+                    min = min.max(m);
+                    nat = nat.max(n);
+                }
+                c = child.next_sibling();
+            }
+            (min, nat, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
+            let obj = self.obj();
+            // ListView allocates only the rows on screen.
+            if self.pending.take() {
+                obj.set_size_request(-1, -1);
+                if let Some(fill) = self.on_fill.borrow().as_ref() {
+                    fill(&obj);
+                }
+            }
+            let mut c = obj.first_child();
+            while let Some(child) = c {
+                if child.should_layout() {
+                    child.allocate(width, height, baseline, None);
+                }
+                c = child.next_sibling();
+            }
+        }
+
         fn snapshot(&self, snapshot: &gtk::Snapshot) {
             let obj = self.obj();
             let (Some((bw, bh)), Some(main)) = (self.covered.get(), self.main.borrow().clone()) else {
@@ -87,8 +120,28 @@ impl RowHolder {
         glib::Object::new()
     }
 
+    /// The row, if it has been made.
+    pub fn row(&self) -> Option<gtk::Widget> {
+        self.imp().main.borrow().clone()
+    }
+
+    /// Drops the row and stands in for it at `height` until shown.
+    pub fn set_placeholder(&self, height: i32) {
+        self.set_child(None::<&gtk::Widget>);
+        self.set_size_request(-1, height);
+        self.imp().pending.set(true);
+    }
+
+    /// Makes the row when a placeholder first comes on screen.
+    pub fn connect_fill(&self, f: impl Fn(&Self) + 'static) {
+        *self.imp().on_fill.borrow_mut() = Some(Box::new(f));
+    }
+
     /// Replaces the row.
     pub fn set_child(&self, child: Option<&impl IsA<gtk::Widget>>) {
+        if self.imp().pending.take() {
+            self.set_size_request(-1, -1);
+        }
         if let Some(old) = self.imp().main.take() {
             old.unparent();
         }
