@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.8.14" date="2026-12-18">
+      <description>
+        <p>In selection mode, round checks appear over the faded avatars instead of checkboxes pushing the rows aside.</p>
+      </description>
+    </release>
     <release version="0.8.13" date="2026-12-15">
       <description>
         <p>Scrolling the message list is smooth on slower devices, and swipes are no longer taken for taps. Rows are now built only as they come on screen.</p>

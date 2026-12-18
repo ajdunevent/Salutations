@@ -658,13 +658,6 @@ impl MessageList {
             self.checked.borrow_mut().clear();
             self.unselect();
         }
-        // ListView keeps a row's widgets when its item is unchanged, so the
-        // bound rows' checkboxes are switched here; new binds read the mode.
-        for (holder, _) in self.rows.borrow().values() {
-            if let Some(check) = holder.upgrade().and_then(|h| row_check(&h)) {
-                check.set_visible(on);
-            }
-        }
         self.sync_checks();
     }
 
@@ -1615,6 +1608,7 @@ impl MessageList {
                     return;
                 }
                 let on_check = row_check(holder.upcast_ref())
+                    .filter(|_| this.select_mode.get())
                     .and_then(|c| c.compute_bounds(&holder))
                     .is_some_and(|b| b.contains_point(&gtk::graphene::Point::new(x as f32, y as f32)));
                 p.set(Some((on_check, ctrl, shift)));
@@ -1712,9 +1706,6 @@ impl MessageList {
     /// Makes `row`'s widgets in `holder` and records its shape's height.
     fn fill(self: &Rc<Self>, row: &MessageObject, holder: &crate::row_holder::RowHolder) {
         let widget = row_widget(row);
-        if let Some(check) = widget.first_child().filter(|c| c.has_css_class("row-check")) {
-            check.set_visible(self.select_mode.get());
-        }
         holder.set_child(Some(&widget));
         self.apply_note(row, holder.upcast_ref());
         self.check_verification(row, &widget);
@@ -2104,7 +2095,8 @@ pub fn avatar_stack(people: &[Person], logos: &[Option<String>]) -> gtk::Widget 
 
 /// The selection checkbox inside a row holder.
 fn row_check(holder: &gtk::Widget) -> Option<gtk::Widget> {
-    holder_row(holder)?.first_child().filter(|c| c.has_css_class("row-check"))
+    let slot = holder_row(holder)?.first_child()?;
+    slot.last_child().filter(|c| c.has_css_class("row-check"))
 }
 
 /// The row inside a row holder; None while it is a placeholder.
@@ -2117,30 +2109,36 @@ pub fn row_widget(row: &MessageObject) -> gtk::Widget {
     let outer = gtk::Box::new(gtk::Orientation::Horizontal, 12);
     outer.add_css_class("message-row");
     outer.set_hexpand(true);
-    // Shown in selection mode. Drawn only; the row's click gesture decides
-    // what a click does.
-    let check = gtk::CheckButton::builder().can_target(false).can_focus(false).valign(gtk::Align::Center).build();
-    check.add_css_class("row-check");
+    // Shown over the avatar in selection mode. Drawn only; the row's click
+    // gesture decides what a click does.
+    let check = gtk::CheckButton::builder()
+        .can_target(false)
+        .can_focus(false)
+        .halign(gtk::Align::Center)
+        .valign(gtk::Align::Center)
+        .css_classes(["row-check", "selection-mode"])
+        .build();
     row.bind_property("checked", &check, "active").sync_create().build();
     row.bind_property("inconsistent", &check, "inconsistent").sync_create().build();
-    outer.append(&check);
     let avatar: gtk::Widget = match d.kind {
         RowKind::Summary => avatar_stack(&d.participants, &d.logos),
         RowKind::Child => {
             outer.add_css_class("child");
             let p = &d.participants[0];
-            let av = crate::people::avatar_verified(32, &p.name, &p.email, d.verified.clone().flatten().as_deref());
-            // One indent level, after any checkbox.
-            av.set_margin_start(28);
-            av.upcast()
+            crate::people::avatar_verified(32, &p.name, &p.email, d.verified.clone().flatten().as_deref()).upcast()
         }
         RowKind::Single => {
             let p = &d.participants[0];
             crate::people::avatar_verified(40, &p.name, &p.email, d.verified.clone().flatten().as_deref()).upcast()
         }
     };
-    avatar.set_valign(gtk::Align::Start);
-    outer.append(&avatar);
+    avatar.add_css_class("row-avatar");
+    let slot = gtk::Overlay::builder().child(&avatar).valign(gtk::Align::Start).build();
+    slot.add_overlay(&check);
+    if d.kind == RowKind::Child {
+        slot.set_margin_start(28);
+    }
+    outer.append(&slot);
 
     let col = gtk::Box::new(gtk::Orientation::Vertical, 2);
     col.set_hexpand(true);
