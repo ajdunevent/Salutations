@@ -59,7 +59,7 @@ pub enum Kind {
 }
 
 type Handler = Rc<dyn Fn()>;
-type AccountHandler = Rc<dyn Fn(String)>;
+type AccountHandler = Rc<dyn Fn(String, String)>;
 
 /// How a message is protected; the protection menu's choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +181,9 @@ pub struct Composer {
     signature_marks: RefCell<Option<(gtk::TextMark, gtk::TextMark)>>,
     /// Set while the composer itself changes the buffer or the toggle.
     signature_internal: Cell<bool>,
+    /// The signature was turned on or off, or edited, by the user; another
+    /// identity's "Include signature by default" then no longer applies.
+    signature_kept: Cell<bool>,
     /// Changes the user made since the last save.
     dirty: Cell<bool>,
     /// Field changes made by the composer itself do not count as edits.
@@ -496,6 +499,7 @@ impl Composer {
             signature_above: Cell::new(false),
             signature_marks: RefCell::new(None),
             signature_internal: Cell::new(false),
+            signature_kept: Cell::new(false),
             dirty: Cell::new(false),
             loading: Cell::new(false),
             on_send: RefCell::new(None),
@@ -626,12 +630,12 @@ impl Composer {
             if this.loading.get() {
                 return;
             }
-            let chosen = this.froms.borrow().get(this.from.selected() as usize).map(|c| c.account.clone());
-            if let Some(uid) = chosen.filter(|u| *u != *this.account.borrow()) {
+            let chosen = this.froms.borrow().get(this.from.selected() as usize).map(|c| (c.account.clone(), c.address.email.clone()));
+            if let Some((uid, email)) = chosen {
                 *this.account.borrow_mut() = uid.clone();
                 let handler = this.on_account.borrow().clone();
                 if let Some(f) = handler {
-                    f(uid);
+                    f(uid, email);
                 }
             }
             this.edited();
@@ -669,6 +673,7 @@ impl Composer {
                 && !this.loading.get()
                 && !this.signature_internal.get()
             {
+                this.signature_kept.set(true);
                 this.apply_signature(b.is_active());
                 this.edited();
             }
@@ -961,8 +966,8 @@ impl Composer {
         self.account.borrow().clone()
     }
 
-    /// Another account chosen in From, with its UID.
-    pub fn connect_account_changed(&self, f: impl Fn(String) + 'static) {
+    /// Another address chosen in From, with its account's UID.
+    pub fn connect_from_changed(&self, f: impl Fn(String, String) + 'static) {
         *self.on_account.borrow_mut() = Some(Rc::new(f));
     }
 
@@ -1036,6 +1041,7 @@ impl Composer {
         let weak = Rc::downgrade(self);
         editor.connect_signature_edited(move || {
             let Some(this) = weak.upgrade() else { return };
+            this.signature_kept.set(true);
             this.signature_internal.set(true);
             this.signature.set_active(false);
             this.signature_internal.set(false);
@@ -1347,6 +1353,7 @@ impl Composer {
         self.important.set_active(out.important);
         self.set_signatures(signature, signature_html);
         self.signature_above.set(signature_above);
+        self.signature_kept.set(kind == Kind::Draft);
         let signature = self.signature_text.borrow().clone();
         self.signature.set_visible(!signature.is_empty());
         let body = if include_signature && !signature.trim().is_empty() {
@@ -1482,14 +1489,17 @@ impl Composer {
         self.send_button.set_label(if sending { "Sending…" } else { "Send" });
     }
 
-    /// After another account is chosen in From: its name, its signature
-    /// in place of the old one while the signature is on, and its keys.
-    /// The protection choice stays when the account can sign.
+    /// After another address is chosen in From: its account's name, its
+    /// signature in its place and position, on as its "Include signature by
+    /// default" says unless the user turned it on or off, and its keys. The
+    /// protection choice stays when the identity can sign.
+    #[allow(clippy::too_many_arguments)]
     pub fn switch_account(
         self: &Rc<Self>,
         account_name: &str,
         signature: &str,
         signature_html: &str,
+        include_signature: bool,
         signature_above: bool,
         mut setup: CryptoSetup,
     ) {
@@ -1501,11 +1511,12 @@ impl Composer {
         self.set_signatures(signature, signature_html);
         self.signature_above.set(signature_above);
         let has = !self.signature_text.borrow().is_empty();
+        let on = has && if self.signature_kept.get() { was_on } else { include_signature };
         self.signature.set_visible(has);
         self.signature_internal.set(true);
-        self.signature.set_active(was_on && has);
+        self.signature.set_active(on);
         self.signature_internal.set(false);
-        if was_on && has {
+        if on {
             self.apply_signature(true);
         } else {
             self.mark_signature(false);
@@ -1586,6 +1597,7 @@ impl Composer {
         if !inside {
             return;
         }
+        self.signature_kept.set(true);
         // Not now: the buffer is mid-change and its marks must stay valid.
         let (buffer, marks) = (self.buffer.clone(), self.signature_marks.take());
         if let Some((a, b)) = marks {

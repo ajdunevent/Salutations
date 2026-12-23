@@ -8,7 +8,8 @@ use super::*;
 
 const DAY: i64 = 86_400;
 
-/// A key to remind about, with the accounts that sign with it as (UID, name).
+/// A key to remind about, with the accounts whose identities sign with it, as
+/// (UID, name).
 struct Due {
     key: OwnKey,
     until: i64,
@@ -28,18 +29,23 @@ fn today() -> String {
 fn due_keys(keys: &[OwnKey], accounts: &[(String, String, ComposePrefs)], now: i64, today: &str) -> Vec<Due> {
     let mut due: Vec<Due> = Vec::new();
     for (uid, name, prefs) in accounts {
-        let (Some(fpr), true) = (&prefs.signing_key, prefs.expiry_warning_days > 0) else { continue };
-        let Some(key) = keys.iter().find(|k| k.fingerprint.eq_ignore_ascii_case(fpr)) else { continue };
-        let Some(until) = key.usable_until.filter(|_| key.usable_at(now)) else { continue };
-        let soon = until - now <= i64::from(prefs.expiry_warning_days) * DAY;
-        let quiet = prefs.quiets(&key.fingerprint, until);
-        let reminded = prefs.expiry_reminded == format!("{}@{today}", key.fingerprint);
-        if !soon || quiet || reminded {
-            continue;
-        }
-        match due.iter_mut().find(|d| d.key.fingerprint == key.fingerprint) {
-            Some(d) => d.accounts.push((uid.clone(), name.clone())),
-            None => due.push(Due { key: key.clone(), until, accounts: vec![(uid.clone(), name.clone())] }),
+        for (fpr, days) in prefs.signing_keys() {
+            if days == 0 {
+                continue;
+            }
+            let Some(key) = keys.iter().find(|k| k.fingerprint.eq_ignore_ascii_case(&fpr)) else { continue };
+            let Some(until) = key.usable_until.filter(|_| key.usable_at(now)) else { continue };
+            let soon = until - now <= i64::from(days) * DAY;
+            let quiet = prefs.quiets(&key.fingerprint, until);
+            let tag = format!("{}@{today}", key.fingerprint);
+            let reminded = prefs.expiry_reminded.split(';').any(|r| r == tag);
+            if !soon || quiet || reminded {
+                continue;
+            }
+            match due.iter_mut().find(|d| d.key.fingerprint == key.fingerprint) {
+                Some(d) => d.accounts.push((uid.clone(), name.clone())),
+                None => due.push(Due { key: key.clone(), until, accounts: vec![(uid.clone(), name.clone())] }),
+            }
         }
     }
     due
@@ -90,7 +96,7 @@ impl Window {
             .borrow()
             .iter()
             .map(|c| (c.account.uid.clone(), c.account.display_name(), settings.compose_for(&c.account.uid)))
-            .filter(|(_, _, p)| p.signing_key.is_some() && p.expiry_warning_days > 0)
+            .filter(|(_, _, p)| p.signing_keys().iter().any(|(_, days)| *days > 0))
             .collect();
         if accounts.is_empty() {
             return;
@@ -150,10 +156,16 @@ impl Window {
                 let quiet = !check.is_active();
                 for (uid, _) in &d.accounts {
                     crate::preferences::save_compose(uid, |p| {
-                        p.expiry_reminded = format!("{}@{day}", d.key.fingerprint);
+                        // Today's reminders, one per key.
+                        let mut reminded: Vec<String> =
+                            p.expiry_reminded.split(';').filter(|r| r.ends_with(&format!("@{day}"))).map(str::to_string).collect();
+                        reminded.push(format!("{}@{day}", d.key.fingerprint));
+                        p.expiry_reminded = reminded.join(";");
                         if quiet {
-                            // Other tags are for earlier expiries or other keys.
-                            p.quiet_expiries = vec![ComposePrefs::expiry_tag(&d.key.fingerprint, d.until)];
+                            // One per key: an earlier expiry's tag goes.
+                            let prefix = format!("{}@", d.key.fingerprint);
+                            p.quiet_expiries.retain(|t| !t.starts_with(&prefix));
+                            p.quiet_expiries.push(ComposePrefs::expiry_tag(&d.key.fingerprint, d.until));
                         }
                     });
                 }
@@ -181,8 +193,14 @@ mod tests {
 
     fn account(days: u32, quiet: &[&str], reminded: &str) -> (String, String, ComposePrefs) {
         let prefs = ComposePrefs {
-            signing_key: Some("FPR".into()),
-            expiry_warning_days: days,
+            own: salutations_core::IdentityPrefs {
+                crypto: salutations_core::Follow::Own(salutations_core::Crypto {
+                    signing_key: Some("FPR".into()),
+                    expiry_warning_days: days,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
             quiet_expiries: quiet.iter().map(|s| s.to_string()).collect(),
             expiry_reminded: reminded.into(),
             ..Default::default()

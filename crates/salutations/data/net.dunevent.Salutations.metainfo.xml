@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.9.0" date="2026-12-23">
+      <description>
+        <p>Identities: each address an account sends from has its own name, default format, signature, and encryption settings, or follows the default identity. Add one from scratch or copy an existing one, pick the default for new messages, and replies go out from the identity the mail was sent to.</p>
+      </description>
+    </release>
     <release version="0.8.14" date="2026-12-18">
       <description>
         <p>In selection mode, round checks appear over the faded avatars instead of checkboxes pushing the rows aside.</p>

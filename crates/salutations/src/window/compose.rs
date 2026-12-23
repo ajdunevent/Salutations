@@ -121,9 +121,9 @@ impl Window {
             }
         });
         let weak = Rc::downgrade(self);
-        self.composer.connect_account_changed(move |uid| {
+        self.composer.connect_from_changed(move |uid, email| {
             if let Some(this) = weak.upgrade() {
-                this.composer_account_changed(&uid);
+                this.composer_from_changed(&uid, &email);
             }
         });
         let weak = Rc::downgrade(self);
@@ -164,14 +164,26 @@ impl Window {
         open.or_else(|| self.default_account())
     }
 
+    /// What mail from `from` in the account sends with.
+    fn identity(account: &AccountCtl, from: &str) -> salutations_core::Identity {
+        Settings::get().identity_for(&account.account.uid, account.account.address().as_deref(), from)
+    }
+
+    /// The account's default identity.
+    fn default_from(account: &AccountCtl) -> salutations_core::Address {
+        let default = Settings::get().compose_for(&account.account.uid).default_identity;
+        account.account.identity_address(default.as_deref()).unwrap_or_else(|| account.account.sender())
+    }
+
     fn compose_new(self: &Rc<Self>) {
         let Some(account) = self.compose_account() else { return };
-        let prefs = Settings::get().compose_for(&account.account.uid);
+        let from = Self::default_from(&account);
+        let identity = Self::identity(&account, &from.email);
         let out = Outgoing {
-            from: account.account.sender(),
-            format: prefs.format,
-            message_id: compose::new_message_id(&account.account.sender().email),
-            sign: prefs.signing_key.is_some(),
+            sign: identity.signing_key().is_some(),
+            message_id: compose::new_message_id(&from.email),
+            from,
+            format: identity.format,
             ..Default::default()
         };
         self.start_compose(account, Kind::New, out, None, None, true);
@@ -188,50 +200,51 @@ impl Window {
     fn compose_reply(self: &Rc<Self>, all: bool, format: Option<Format>) {
         let Some((account, folder, uid, msg)) = self.shown_original() else { return };
         let orig = Original::from_parts(&msg, self.viewer.quoted_body().as_ref());
-        let prefs = Settings::get().compose_for(&account.account.uid);
         let encrypted = self.viewer.protection().is_some_and(|p| p.encrypted);
         let (to, cc) = compose::reply_recipients(&orig, all, &account.account.own_addresses());
         let (in_reply_to, references) = compose::threading(&orig);
+        let from = self.reply_from(&account, &orig);
+        let identity = Self::identity(&account, &from.email);
+        let (signs, c) = (identity.signing_key().is_some(), &identity.crypto);
         let out = Outgoing {
-            from: self.reply_from(&account, &orig),
+            from,
             to: compose::format_addresses(&to),
             cc: compose::format_addresses(&cc),
             subject: compose::reply_subject(&orig.subject),
             body: format!("\n\n{}", compose::reply_quote(&orig, &date_text(orig.date))),
-            format: format.unwrap_or(prefs.format),
+            format: format.unwrap_or(identity.format),
             message_id: compose::new_message_id(&account.account.sender().email),
             in_reply_to,
             references,
-            sign: prefs.signing_key.is_some(),
-            encrypt: prefs.signing_key.is_some() && ((encrypted && prefs.encrypt_replies) || prefs.encrypt_new),
+            sign: signs,
+            encrypt: signs && ((encrypted && c.encrypt_replies) || c.encrypt_new),
             ..Default::default()
         };
         self.start_compose(account, Kind::Reply, out, Some((folder, uid)), None, true);
     }
 
-    /// Replies go out from the alias the original was sent to, when it was
-    /// sent to one.
+    /// Replies go out from the identity the original was sent to, else the
+    /// default one.
     fn reply_from(&self, account: &AccountCtl, orig: &Original) -> salutations_core::Address {
         let recipients: Vec<&salutations_core::Address> = orig.to.iter().chain(&orig.cc).collect();
-        account
-            .account
-            .aliases()
-            .into_iter()
+        std::iter::once(account.account.sender())
+            .chain(account.account.aliases())
             .find(|a| recipients.iter().any(|r| r.email.eq_ignore_ascii_case(&a.email)))
-            .unwrap_or_else(|| account.account.sender())
+            .unwrap_or_else(|| Self::default_from(account))
     }
 
     fn compose_forward(self: &Rc<Self>, attach: bool) {
         let Some((account, folder, uid, msg)) = self.shown_original() else { return };
         let body = self.viewer.quoted_body();
         let orig = Original::from_parts(&msg, body.as_ref());
-        let prefs = Settings::get().compose_for(&account.account.uid);
+        let from = self.reply_from(&account, &orig);
+        let identity = Self::identity(&account, &from.email);
         let mut out = Outgoing {
-            from: self.reply_from(&account, &orig),
+            sign: identity.signing_key().is_some(),
+            from,
             subject: compose::forward_subject(&orig.subject),
-            format: prefs.format,
+            format: identity.format,
             message_id: compose::new_message_id(&account.account.sender().email),
-            sign: prefs.signing_key.is_some(),
             forwarded_id: orig.message_id.clone(),
             ..Default::default()
         };
@@ -288,33 +301,34 @@ impl Window {
         self.cancel_read_timer();
         self.list.unselect();
         self.viewer.forget();
-        let prefs = Settings::get().compose_for(&account.account.uid);
+        let identity = Self::identity(&account, &out.from.email);
+        let (sig, c) = (&identity.signature, &identity.crypto);
         let froms = self.sender_choices();
         self.composer.load(
             kind,
             &out,
             froms,
             &account.account.uid,
-            &prefs.signature,
-            &prefs.signature_html,
-            add_signature && prefs.include_signature,
-            prefs.signature_above,
+            &sig.plain,
+            &sig.html,
+            add_signature && sig.include,
+            sig.above,
             &account.account.display_name(),
         );
         // A draft keeps the choice it was saved with.
-        let encrypt = out.encrypt || (matches!(kind, Kind::New | Kind::Forward) && prefs.encrypt_new);
+        let encrypt = out.encrypt || (matches!(kind, Kind::New | Kind::Forward) && c.encrypt_new);
         self.composer.set_crypto(CryptoSetup {
-            available: prefs.signing_key.is_some(),
+            available: c.signing_key.is_some(),
             protection: match (encrypt, out.sign) {
                 (true, _) => Protection::SignEncrypt,
                 (false, true) => Protection::Sign,
                 (false, false) => Protection::None,
             },
-            autocrypt: prefs.autocrypt,
-            attach: prefs.attach_key,
+            autocrypt: c.autocrypt,
+            attach: c.attach_key,
         });
         self.load_composer_key(&account, &out.from.email, &out.message_id);
-        self.check_composer_key(&account, &out.message_id);
+        self.check_composer_key(&account, &out.from.email, &out.message_id);
         *self.compose.borrow_mut() =
             Some(Compose { account, draft_uid, original: replied, kind, idle: None, unsaved_since: None });
         self.content_stack.set_visible_child_name("composer");
@@ -344,10 +358,11 @@ impl Window {
         out
     }
 
-    /// Exports the account's public key for the composer's key tile.
+    /// Exports the identity's public key for the composer's key tile.
     fn load_composer_key(&self, account: &AccountCtl, email: &str, message_id: &str) {
-        let Some(signer) = Settings::get().compose_for(&account.account.uid).signing_key else { return };
+        let Some(signer) = Self::identity(account, email).crypto.signing_key else { return };
         let (ctx, email, composer) = (self.gpg.clone(), email.to_string(), self.composer.clone());
+        let email_now = email.clone();
         let (message_id, uid) = (message_id.to_string(), account.account.uid.clone());
         glib::spawn_future_local(async move {
             struct Handoff<T>(T);
@@ -363,17 +378,18 @@ impl Window {
             if let Ok(Handoff(Ok(key))) = key
                 && composer.outgoing().message_id == message_id
                 && composer.account() == uid
+                && composer.outgoing().from.email.eq_ignore_ascii_case(&email_now)
             {
                 composer.set_key(key);
             }
         });
     }
 
-    /// Turns Sign and Encrypt off with a banner when the account's key
+    /// Turns Sign and Encrypt off with a banner when the identity's key
     /// cannot be used, and notes when it stops being usable.
-    fn check_composer_key(self: &Rc<Self>, account: &AccountCtl, message_id: &str) {
+    fn check_composer_key(self: &Rc<Self>, account: &AccountCtl, email: &str, message_id: &str) {
         self.composer_key_until.set(None);
-        let Some(signer) = Settings::get().compose_for(&account.account.uid).signing_key else { return };
+        let Some(signer) = Self::identity(account, email).crypto.signing_key else { return };
         let (this, uid, message_id) = (self.clone(), account.account.uid.clone(), message_id.to_string());
         glib::spawn_future_local(async move {
             let fingerprint = signer.clone();
@@ -412,42 +428,50 @@ impl Window {
             };
             if glib::real_time() / 1_000_000 >= until {
                 // Rechecked with gpg in case the key was extended.
-                this.check_composer_key(&account, &this.composer.outgoing().message_id);
+                let out = this.composer.outgoing();
+                this.check_composer_key(&account, &out.from.email, &out.message_id);
             }
             glib::ControlFlow::Continue
         });
     }
 
-    /// Another account chosen in From: the message becomes that account's,
-    /// and a draft already saved moves to its Drafts.
-    fn composer_account_changed(self: &Rc<Self>, uid: &str) {
+    /// Another address chosen in From: its identity's signature and key,
+    /// and, for another account's address, the message becomes that
+    /// account's and a draft already saved moves to its Drafts.
+    fn composer_from_changed(self: &Rc<Self>, uid: &str, email: &str) {
         let Some(new) = self.accounts.borrow().iter().find(|c| c.account.uid == uid).cloned() else { return };
-        let old = {
+        let (moved, old) = {
             let mut c = self.compose.borrow_mut();
             let Some(c) = c.as_mut() else { return };
             if Rc::ptr_eq(&c.account, &new) {
-                return;
+                (false, None)
+            } else {
+                let old_account = std::mem::replace(&mut c.account, new.clone());
+                (true, c.draft_uid.take().map(|d| (old_account, d)))
             }
-            let old_account = std::mem::replace(&mut c.account, new.clone());
-            c.draft_uid.take().map(|d| (old_account, d))
         };
-        let prefs = Settings::get().compose_for(&new.account.uid);
+        let identity = Self::identity(&new, email);
+        let (sig, c) = (&identity.signature, &identity.crypto);
         self.composer.switch_account(
             &new.account.display_name(),
-            &prefs.signature,
-            &prefs.signature_html,
-            prefs.signature_above,
+            &sig.plain,
+            &sig.html,
+            sig.include,
+            sig.above,
             CryptoSetup {
-                available: prefs.signing_key.is_some(),
+                available: c.signing_key.is_some(),
                 protection: Protection::None,
-                autocrypt: prefs.autocrypt,
-                attach: prefs.attach_key,
+                autocrypt: c.autocrypt,
+                attach: c.attach_key,
             },
         );
         let out = self.composer.outgoing();
         self.load_composer_key(&new, &out.from.email, &out.message_id);
-        self.check_composer_key(&new, &out.message_id);
+        self.check_composer_key(&new, &out.from.email, &out.message_id);
         self.composer.mark_dirty();
+        if !moved {
+            return;
+        }
         let Some((old_account, old_uid)) = old else {
             self.schedule_save();
             return;
@@ -481,10 +505,11 @@ impl Window {
     /// the default account; a message being written is saved first.
     pub(crate) fn compose_external(self: &Rc<Self>, mailto: Option<salutations_core::mailto::Mailto>) {
         let Some(account) = self.default_account() else { return };
-        let prefs = Settings::get().compose_for(&account.account.uid);
         let m = mailto.unwrap_or_default();
+        let from = Self::default_from(&account);
+        let identity = Self::identity(&account, &from.email);
         let out = Outgoing {
-            from: account.account.sender(),
+            from,
             to: m.to,
             cc: m.cc,
             bcc: m.bcc,
@@ -492,9 +517,9 @@ impl Window {
             body: m.body,
             in_reply_to: m.in_reply_to.clone(),
             references: m.in_reply_to.into_iter().collect(),
-            format: prefs.format,
+            format: identity.format,
             message_id: compose::new_message_id(&account.account.sender().email),
-            sign: prefs.signing_key.is_some(),
+            sign: identity.signing_key().is_some(),
             ..Default::default()
         };
         self.window.present();
@@ -576,7 +601,7 @@ impl Window {
         let drafts = drafts.ok_or("this account has no Drafts folder")?;
         let store = account.eng.store().ok_or("the account is not connected")?;
         let folder = self.session.folder_future(&store, &drafts).await.map_err(|e| e.message().to_string())?;
-        let keys = self.composer_keys(account);
+        let keys = self.account_keys(account, &out.from.email);
         let msg = send::prepare(self.gpg.clone(), out, keys, true).await.map_err(|e| e.message().to_string())?;
         let before: HashSet<String> = folder.uids().into_iter().map(|u| u.to_string()).collect();
         let uid = folder.append(&msg, send::DRAFT_FLAGS).await.map_err(|e| e.message().to_string())?;
@@ -870,7 +895,7 @@ impl Window {
         self.composer.set_sending(true);
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let keys = this.composer_keys(&account);
+            let keys = this.account_keys(&account, &out.from.email);
             let result = remote::send_message(&this.gpg, &account.account, &out, keys).await;
             this.composer.set_sending(false);
             let sent = match result {
@@ -980,18 +1005,12 @@ impl Window {
         }
     }
 
-    /// The account's key and whether it goes in an Autocrypt header.
-    fn composer_keys(&self, account: &AccountCtl) -> Option<send::Keys> {
-        self.account_keys(account)
-    }
-
-    /// The account's key and its Autocrypt setting, also for messages sent
-    /// without the composer (the send queue). An attached key is one of
-    /// the message's attachments.
-    pub(super) fn account_keys(&self, account: &AccountCtl) -> Option<send::Keys> {
-        let prefs = Settings::get().compose_for(&account.account.uid);
-        let signer = prefs.signing_key?;
-        Some(send::Keys { signer, autocrypt: prefs.autocrypt })
+    /// The From identity's key and its Autocrypt setting, also for
+    /// messages sent without the composer (the send queue). An attached key
+    /// is one of the message's attachments.
+    pub(super) fn account_keys(&self, account: &AccountCtl, from: &str) -> Option<send::Keys> {
+        let c = Self::identity(account, from).crypto;
+        Some(send::Keys { signer: c.signing_key?, autocrypt: c.autocrypt })
     }
 
     /// The decrypted content of an encrypted message, else None.
@@ -1114,14 +1133,15 @@ impl Window {
     }
 
     /// Shows Reply and Reply All as menus (Plain Text or Markdown) when the
-    /// shown message is HTML and its account writes plain text.
+    /// shown message is HTML and the identity replying writes plain text.
     pub(super) fn update_reply_bar(&self) {
         let shown = self.viewer.current();
         self.viewer_view.set_reveal_bottom_bars(shown.is_some());
-        let choose = shown
-            .and_then(|(folder, _)| self.account_of(&folder))
-            .is_some_and(|a| Settings::get().compose_for(&a.account.uid).format == Format::Plain)
-            && self.viewer.is_html();
+        let replier = shown.and_then(|(folder, _)| self.account_of(&folder)).zip(self.viewer.message());
+        let choose = replier.is_some_and(|(a, msg)| {
+            let from = self.reply_from(&a, &Original::from_parts(&msg, None));
+            Self::identity(&a, &from.email).format == Format::Plain
+        }) && self.viewer.is_html();
         let page = if choose { "menu" } else { "button" };
         self.reply_stack.set_visible_child_name(page);
         self.reply_all_stack.set_visible_child_name(page);

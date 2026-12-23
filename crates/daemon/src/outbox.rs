@@ -58,8 +58,8 @@ impl Daemon {
         // composed rather than as saved (drafts are never signed).
         let body = self.decrypt(&msg).await;
         let out = salutations_core::compose::from_draft_with(&msg, body.as_ref());
-        let prefs = Settings::get().compose_for(acct.uid());
-        let keys = prefs.signing_key.map(|signer| send::Keys { signer, autocrypt: prefs.autocrypt });
+        let c = Settings::get().identity_for(acct.uid(), acct.account.address().as_deref(), &out.from.email).crypto;
+        let keys = c.signing_key.map(|signer| send::Keys { signer, autocrypt: c.autocrypt });
         let result = send::send(&self.engine.session, &acct.account, &out, keys).await;
         self.set_sending(acct, None);
         match result {

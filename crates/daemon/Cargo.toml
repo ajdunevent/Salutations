@@ -1,6 +1,6 @@
 [package]
 name = "salutations-daemon"
-version = "0.8.14"
+version = "0.9.0"
 description = "Salutations' background process: syncing, notifications and rules without GTK"
 license.workspace = true
 edition.workspace = true

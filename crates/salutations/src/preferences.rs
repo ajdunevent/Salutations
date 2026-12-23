@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::{gio, glib};
+use gtk::glib;
 use salutations_core::edataserver::SourceRegistry;
 use salutations_core::offline::{self, Download, OfflineSync, Refresh, TimeUnit, Window as AgeWindow};
 use salutations_core::crypto::{self, KeyState, OwnKey};
@@ -593,7 +593,7 @@ fn accounts_page(
         let folders = entry.folders.clone();
         page.add(&receiving_group(registry, entry, &title, on_account));
         page.add(&crate::folder_prefs::folders_group(dialog, &account.uid, folder_hooks));
-        for g in sending_groups(&account) {
+        for g in sending_groups(dialog, &account) {
             page.add(&g);
         }
         page.add(&crate::rule_editor::group(&account.uid, folders, apply_rule));
@@ -740,7 +740,7 @@ fn account_subpage(
     page.add(&unified);
     page.add(&receiving_group(registry, entry, "Receiving", on_account));
     page.add(&crate::folder_prefs::folders_group(dialog, &account.uid, folder_hooks));
-    for g in sending_groups(&account) {
+    for g in sending_groups(dialog, &account) {
         page.add(&g);
     }
     page.add(&crate::rule_editor::group(&account.uid, folders, apply_rule));
@@ -760,222 +760,18 @@ pub(crate) fn save_compose(uid: &str, f: impl FnOnce(&mut salutations_core::Comp
     }
 }
 
-const FORMATS: [salutations_core::compose::Format; 3] = {
+pub(crate) const FORMATS: [salutations_core::compose::Format; 3] = {
     use salutations_core::compose::Format;
     [Format::Rich, Format::Markdown, Format::Plain]
 };
 
-/// Default format, From aliases, and the signature.
-fn sending_groups(account: &Account) -> Vec<adw::PreferencesGroup> {
-    use salutations_core::compose::{self, Format};
-    let prefs = Settings::get().compose_for(&account.uid);
-    let uid = account.uid.clone();
-
-    let sending = adw::PreferencesGroup::builder().title("Sending").build();
-    let format = adw::ComboRow::builder()
-        .title("Default format")
-        .model(&gtk::StringList::new(&FORMATS.map(Format::label)))
-        .selected(FORMATS.iter().position(|f| *f == prefs.format).unwrap_or(1) as u32)
-        .build();
-    sending.add(&format);
-    {
-        let uid = uid.clone();
-        format.connect_selected_notify(move |row| {
-            let f = FORMATS.get(row.selected() as usize).copied().unwrap_or_default();
-            save_compose(&uid, |p| p.format = f);
-        });
-    }
-    let aliases = adw::ExpanderRow::builder()
-        .title("Other from addresses")
-        .build();
-    sending.add(&aliases);
-    let add = adw::EntryRow::builder().title("Add an address").show_apply_button(true).build();
-    let rows: Rc<RefCell<Vec<adw::ActionRow>>> = Rc::default();
-    let refill: Refill = Rc::default();
-    let fill = {
-        let (account, aliases, add, rows, refill) = (account.clone(), aliases.clone(), add.clone(), rows.clone(), refill.clone());
-        Rc::new(move || {
-            for r in rows.borrow_mut().drain(..) {
-                aliases.remove(&r);
-            }
-            if add.parent().is_some() {
-                aliases.remove(&add);
-            }
-            let list = account.aliases();
-            for (i, a) in list.iter().enumerate() {
-                let row = adw::ActionRow::builder().title(glib::markup_escape_text(&compose::format_address(a))).build();
-                let remove = gtk::Button::builder()
-                    .icon_name("edit-delete-symbolic")
-                    .tooltip_text("Remove")
-                    .valign(gtk::Align::Center)
-                    .css_classes(["flat"])
-                    .build();
-                let (account, refill) = (account.clone(), refill.clone());
-                remove.connect_clicked(move |_| {
-                    let mut list = account.aliases();
-                    if i < list.len() {
-                        list.remove(i);
-                    }
-                    account.set_aliases(&list);
-                    let f = refill.borrow().clone();
-                    if let Some(f) = f {
-                        glib::idle_add_local_once(move || f());
-                    }
-                });
-                row.add_suffix(&remove);
-                aliases.add_row(&row);
-                rows.borrow_mut().push(row);
-            }
-            aliases.add_row(&add);
-        })
-    };
-    *refill.borrow_mut() = Some(fill.clone());
-    fill();
-    {
-        let (account, fill) = (account.clone(), fill.clone());
-        add.connect_apply(move |row| {
-            let text = row.text().to_string();
-            match compose::parse_addresses(&text) {
-                Ok(new) if !new.is_empty() => {
-                    let mut list = account.aliases();
-                    for a in new {
-                        if !list.iter().any(|x| x.email.eq_ignore_ascii_case(&a.email)) {
-                            list.push(a);
-                        }
-                    }
-                    account.set_aliases(&list);
-                    row.set_text("");
-                    row.remove_css_class("error");
-                    fill();
-                }
-                _ => row.add_css_class("error"),
-            }
-        });
-    }
-
-    const PLAIN_NOTE: &str = "For Markdown and plain text messages";
-    const RICH_NOTE: &str = "For rich text messages. If it is left blank, the plain text signature is used.";
-    let signature = adw::PreferencesGroup::builder().title("Signature").build();
-    let buffer = gtk::TextBuffer::new(None);
-    buffer.set_text(&prefs.signature);
-    let text = gtk::TextView::builder()
-        .buffer(&buffer)
-        .wrap_mode(gtk::WrapMode::WordChar)
-        .top_margin(10)
-        .bottom_margin(10)
-        .left_margin(12)
-        .right_margin(12)
-        .height_request(120)
-        .accepts_tab(false)
-        .css_classes(["signature-text"])
-        .build();
-    {
-        let uid = uid.clone();
-        let pending: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
-        buffer.connect_changed(move |b| {
-            if let Some(id) = pending.borrow_mut().take() {
-                id.remove();
-            }
-            let (uid, b, p) = (uid.clone(), b.clone(), pending.clone());
-            *pending.borrow_mut() = Some(glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
-                p.borrow_mut().take();
-                let (s, e) = b.bounds();
-                let text = b.text(&s, &e, false).to_string();
-                save_compose(&uid, |p| p.signature = text);
-            }));
-        });
-    }
-    let editor = crate::rich_editor::RichEditor::new();
-    editor.web.set_vexpand(false);
-    editor.web.set_size_request(-1, 120);
-    editor.set_html(&prefs.signature_html);
-    let bar = crate::rich_editor::FormatBar::new(&editor);
-    bar.widget.set_margin_start(6);
-    bar.widget.set_margin_top(6);
-    bar.widget.set_margin_bottom(6);
-    let rich_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    rich_box.append(&bar.widget);
-    rich_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    rich_box.append(&editor.web);
-    let stack = gtk::Stack::builder().vhomogeneous(false).build();
-    stack.add_named(&text, Some("plain"));
-    stack.add_named(&rich_box, Some("rich"));
-    let kinds = adw::ToggleGroup::builder().hexpand(true).homogeneous(true).build();
-    kinds.add(adw::Toggle::builder().name("plain").label("Plain text").build());
-    kinds.add(adw::Toggle::builder().name("rich").label("Rich text").build());
-    kinds.set_margin_start(6);
-    kinds.set_margin_end(6);
-    kinds.set_margin_top(6);
-    kinds.set_margin_bottom(6);
-    let card = gtk::Box::new(gtk::Orientation::Vertical, 0);
-    card.add_css_class("card");
-    card.set_overflow(gtk::Overflow::Hidden);
-    card.append(&kinds);
-    card.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-    card.append(&stack);
-    signature.add(&card);
-    {
-        let (stack, group) = (stack.clone(), signature.clone());
-        let show = move |name: &str| {
-            stack.set_visible_child_name(name);
-            group.set_description(Some(if name == "rich" { RICH_NOTE } else { PLAIN_NOTE }));
-        };
-        let start = if prefs.format == Format::Rich { "rich" } else { "plain" };
-        kinds.set_active_name(Some(start));
-        show(start);
-        kinds.connect_active_name_notify(move |k| show(k.active_name().as_deref().unwrap_or("plain")));
-    }
-    {
-        let uid = uid.clone();
-        let pending: Rc<RefCell<Option<glib::SourceId>>> = Rc::default();
-        let weak = Rc::downgrade(&editor);
-        editor.connect_changed(move || {
-            if let Some(id) = pending.borrow_mut().take() {
-                id.remove();
-            }
-            let (uid, weak, p) = (uid.clone(), weak.clone(), pending.clone());
-            *pending.borrow_mut() = Some(glib::timeout_add_local_once(std::time::Duration::from_millis(500), move || {
-                p.borrow_mut().take();
-                let Some(e) = weak.upgrade() else { return };
-                let html = e.html();
-                // An editor emptied by hand keeps a line break.
-                let html = if compose::html_to_text(&html).trim().is_empty() && !html.contains("<img") { String::new() } else { html };
-                save_compose(&uid, |p| p.signature_html = html);
-            }));
-        });
-    }
-    // The card's handler keeps the editor for as long as the card lives.
-    card.connect_destroy(move |_| {
-        let _ = &editor;
-    });
-    let options = adw::PreferencesGroup::new();
-    let include = adw::SwitchRow::builder()
-        .title("Include signature by default")
-        .active(prefs.include_signature)
-        .build();
-    options.add(&include);
-    {
-        let uid = uid.clone();
-        include.connect_active_notify(move |row| {
-            let on = row.is_active();
-            save_compose(&uid, |p| p.include_signature = on);
-        });
-    }
-    let position = adw::ComboRow::builder()
-        .title("Signature position")
-        .model(&gtk::StringList::new(&["Below quotes", "Above quotes"]))
-        .selected(if prefs.signature_above { 1 } else { 0 })
-        .build();
-    options.add(&position);
-    position.connect_selected_notify(move |row| {
-        let above = row.selected() == 1;
-        save_compose(&uid, |p| p.signature_above = above);
-    });
-    vec![sending, signature, options, encryption_group(account)]
+/// Sending is set per identity.
+fn sending_groups(dialog: &adw::PreferencesDialog, account: &Account) -> Vec<adw::PreferencesGroup> {
+    crate::identity_prefs::groups(dialog, account)
 }
 
 /// The choices for "Warn before key expiry", in days; 0 is None.
-const WARN_DAYS: [(u32, &str); 5] = [(0, "None"), (2, "2 days"), (14, "14 days"), (30, "30 days"), (90, "90 days")];
+pub(crate) const WARN_DAYS: [(u32, &str); 5] = [(0, "None"), (2, "2 days"), (14, "14 days"), (30, "30 days"), (90, "90 days")];
 
 /// The key's line in the picker: algorithm, creation, and expiry or why
 /// it cannot be used.
@@ -992,7 +788,7 @@ fn key_details(k: &OwnKey) -> String {
 }
 
 /// The Signing key row's subtitle, as markup.
-fn key_summary(keys: &[OwnKey], fingerprint: Option<&str>) -> String {
+pub(crate) fn key_summary(keys: &[OwnKey], fingerprint: Option<&str>) -> String {
     let Some(f) = fingerprint else { return "None".into() };
     let id = crate::viewer::short_key(f);
     match keys.iter().find(|k| k.fingerprint.eq_ignore_ascii_case(f)) {
@@ -1001,9 +797,30 @@ fn key_summary(keys: &[OwnKey], fingerprint: Option<&str>) -> String {
     }
 }
 
-/// A dialog listing None and the usable secret keys, those with `address`
-/// first, plus `current` when it is not usable; choosing one closes it.
-fn key_picker(parent: &impl IsA<gtk::Widget>, keys: &[OwnKey], current: Option<&str>, address: Option<&str>, pick: impl Fn(Option<String>) + 'static) {
+/// A choice in the signing key picker.
+#[derive(Clone, PartialEq)]
+pub(crate) enum KeyChoice {
+    /// The default identity's.
+    Follow,
+    /// A key, or None.
+    Key(Option<String>),
+}
+
+/// A dialog listing Same as default identity (with `follow`), None, and the
+/// usable secret keys, those with `address` first, plus the current key
+/// when it is not usable; choosing one closes it.
+pub(crate) fn key_picker(
+    parent: &impl IsA<gtk::Widget>,
+    keys: &[OwnKey],
+    choice: KeyChoice,
+    follow: bool,
+    address: Option<&str>,
+    pick: impl Fn(KeyChoice) + 'static,
+) {
+    let current = match &choice {
+        KeyChoice::Key(k) => k.as_deref(),
+        KeyChoice::Follow => None,
+    };
     let now = glib::real_time() / 1_000_000;
     let mut shown: Vec<&OwnKey> =
         keys.iter().filter(|k| k.usable_at(now) || current.is_some_and(|c| k.fingerprint.eq_ignore_ascii_case(c))).collect();
@@ -1017,13 +834,18 @@ fn key_picker(parent: &impl IsA<gtk::Widget>, keys: &[OwnKey], current: Option<&
         r.add_prefix(&check);
         list.append(&r);
     };
-    row("None", "Signing, encryption, and key sharing off", current.is_none());
-    let mut choices: Vec<Option<String>> = vec![None];
+    let mut choices: Vec<KeyChoice> = Vec::new();
+    if follow {
+        row("Same as default identity", "Uses the default identity's key", choice == KeyChoice::Follow);
+        choices.push(KeyChoice::Follow);
+    }
+    row("None", "Signing, encryption, and key sharing off", choice == KeyChoice::Key(None));
+    choices.push(KeyChoice::Key(None));
     for k in &shown {
         let on = current.is_some_and(|c| k.fingerprint.eq_ignore_ascii_case(c));
         let subtitle = format!("{}\n{}", key_details(k), crate::viewer::short_key(&k.fingerprint));
         row(&glib::markup_escape_text(&k.user_id), &glib::markup_escape_text(&subtitle), on);
-        choices.push(Some(k.fingerprint.clone()));
+        choices.push(KeyChoice::Key(Some(k.fingerprint.clone())));
     }
     let column = gtk::Box::builder()
         .orientation(gtk::Orientation::Vertical)
@@ -1045,173 +867,6 @@ fn key_picker(parent: &impl IsA<gtk::Widget>, keys: &[OwnKey], current: Option<&
         d.close();
     });
     dialog.present(Some(parent));
-}
-
-/// The account's OpenPGP key, when it encrypts automatically, and how its
-/// public key is shared.
-fn encryption_group(account: &Account) -> adw::PreferencesGroup {
-    use salutations_core::AttachKey;
-    let prefs = Settings::get().compose_for(&account.uid);
-    let uid = account.uid.clone();
-    let group = adw::PreferencesGroup::builder().title("Encryption").build();
-    let key = adw::ActionRow::builder().title("Signing key").subtitle("None").build();
-    let select = gtk::Button::builder().label("Select key…").valign(gtk::Align::Center).build();
-    key.add_suffix(&select);
-    key.set_activatable_widget(Some(&select));
-    group.add(&key);
-    let encrypt_new = adw::SwitchRow::builder()
-        .title("Encrypt new messages automatically")
-        .active(prefs.encrypt_new)
-        .build();
-    group.add(&encrypt_new);
-    let encrypt_replies = adw::SwitchRow::builder()
-        .title("Encrypt replies to encrypted messages")
-        .active(prefs.encrypt_replies)
-        // Replies are encrypted anyway while new messages are.
-        .visible(!prefs.encrypt_new)
-        .build();
-    group.add(&encrypt_replies);
-    let autocrypt = adw::SwitchRow::builder()
-        .title("Include public key in messages")
-        .subtitle("via Autocrypt")
-        .active(prefs.autocrypt)
-        .build();
-    group.add(&autocrypt);
-    let attach = adw::ComboRow::builder()
-        .title("Also include as an attachment")
-        .subtitle("Supports older clients")
-        .model(&gtk::StringList::new(&["Always", "When signed", "Never"]))
-        .selected(match prefs.attach_key {
-            AttachKey::Always => 0,
-            AttachKey::WhenProtected => 1,
-            AttachKey::Never => 2,
-        })
-        .visible(prefs.autocrypt)
-        .build();
-    // Styled as a child of the switch above.
-    attach.add_css_class("preset-custom");
-    group.add(&attach);
-    let warn = adw::ComboRow::builder()
-        .title("Warn before key expiry")
-        .model(&gtk::StringList::new(&WARN_DAYS.iter().map(|(_, l)| *l).collect::<Vec<_>>()))
-        .selected(WARN_DAYS.iter().position(|(d, _)| *d == prefs.expiry_warning_days).unwrap_or(3) as u32)
-        .build();
-    group.add(&warn);
-    {
-        let uid = uid.clone();
-        warn.connect_selected_notify(move |row| {
-            let days = WARN_DAYS.get(row.selected() as usize).map_or(0, |(d, _)| *d);
-            save_compose(&uid, |p| p.expiry_warning_days = days);
-        });
-    }
-    let quiet = adw::ActionRow::builder().visible(false).build();
-    let turn_on = gtk::Button::builder().label("Turn on").valign(gtk::Align::Center).build();
-    quiet.add_suffix(&turn_on);
-    group.add(&quiet);
-    // The keys are listed by gpg, so the rows fill in once it answers.
-    let keys: Rc<RefCell<Vec<OwnKey>>> = Rc::default();
-    let show_quiet = {
-        let (quiet, uid, keys) = (quiet.clone(), uid.clone(), keys.clone());
-        Rc::new(move |fingerprint: Option<&str>| {
-            let prefs = Settings::get().compose_for(&uid);
-            let keys = keys.borrow();
-            let until = |f: &str| keys.iter().find(|k| k.fingerprint.eq_ignore_ascii_case(f)).and_then(|k| k.usable_until);
-            let off = fingerprint.filter(|f| until(f).is_some_and(|t| prefs.quiets(f, t)));
-            quiet.set_visible(off.is_some());
-            if let Some(f) = off {
-                quiet.set_title(&format!("Reminders off for {}", crate::viewer::short_key(f)));
-            }
-        })
-    };
-    {
-        let (uid, quiet) = (uid.clone(), quiet.clone());
-        turn_on.connect_clicked(move |_| {
-            save_compose(&uid, |p| p.quiet_expiries.clear());
-            quiet.set_visible(false);
-        });
-    }
-    let dependents: Vec<gtk::Widget> = vec![
-        encrypt_new.clone().upcast(),
-        encrypt_replies.clone().upcast(),
-        autocrypt.clone().upcast(),
-        attach.clone().upcast(),
-        warn.clone().upcast(),
-    ];
-    let has_key = prefs.signing_key.is_some();
-    for d in &dependents {
-        d.set_sensitive(has_key);
-    }
-
-    let chosen = Rc::new(RefCell::new(prefs.signing_key.clone()));
-    {
-        let (key, keys, chosen, show_quiet) = (key.downgrade(), keys.clone(), chosen.clone(), show_quiet.clone());
-        glib::spawn_future_local(async move {
-            let listed = gio::spawn_blocking(salutations_core::crypto::list_own_keys_sync)
-                .await
-                .unwrap_or_else(|_| Err("gpg failed".into()));
-            let Some(key) = key.upgrade() else { return };
-            match listed {
-                Ok(listed) => {
-                    *keys.borrow_mut() = listed;
-                    key.set_subtitle(&key_summary(&keys.borrow(), chosen.borrow().as_deref()));
-                    show_quiet(chosen.borrow().as_deref());
-                }
-                // Without gpg's reason a failed listing looks like a missing key.
-                Err(why) => key.set_subtitle(&format!("Cannot list keys: {}", glib::markup_escape_text(&why))),
-            }
-        });
-    }
-    {
-        let (row, address) = (key.clone(), account.address());
-        let (uid, deps) = (uid.clone(), dependents.clone());
-        select.connect_clicked(move |button| {
-            let (listed, current) = (keys.borrow().clone(), chosen.borrow().clone());
-            let (row, keys, chosen, uid, deps) = (row.clone(), keys.clone(), chosen.clone(), uid.clone(), deps.clone());
-            let show_quiet = show_quiet.clone();
-            let pick = move |fingerprint: Option<String>| {
-                for d in &deps {
-                    d.set_sensitive(fingerprint.is_some());
-                }
-                row.set_subtitle(&key_summary(&keys.borrow(), fingerprint.as_deref()));
-                show_quiet(fingerprint.as_deref());
-                save_compose(&uid, |p| p.signing_key = fingerprint.clone());
-                *chosen.borrow_mut() = fingerprint;
-            };
-            key_picker(button, &listed, current.as_deref(), address.as_deref(), pick);
-        });
-    }
-    {
-        let (uid, replies) = (uid.clone(), encrypt_replies.clone());
-        encrypt_new.connect_active_notify(move |row| {
-            let on = row.is_active();
-            save_compose(&uid, |p| p.encrypt_new = on);
-            replies.set_visible(!on);
-        });
-    }
-    {
-        let uid = uid.clone();
-        encrypt_replies.connect_active_notify(move |row| {
-            let on = row.is_active();
-            save_compose(&uid, |p| p.encrypt_replies = on);
-        });
-    }
-    {
-        let (uid, attach) = (uid.clone(), attach.clone());
-        autocrypt.connect_active_notify(move |row| {
-            let on = row.is_active();
-            attach.set_visible(on);
-            save_compose(&uid, |p| p.autocrypt = on);
-        });
-    }
-    attach.connect_selected_notify(move |row| {
-        let v = match row.selected() {
-            0 => AttachKey::Always,
-            1 => AttachKey::WhenProtected,
-            _ => AttachKey::Never,
-        };
-        save_compose(&uid, |p| p.attach_key = v);
-    });
-    group
 }
 
 /// Changes the account's Salutations-kept sync settings and saves them.

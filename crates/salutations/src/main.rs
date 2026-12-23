@@ -10,6 +10,7 @@ mod folder_object;
 mod folder_prefs;
 mod fit_stack;
 mod folder_pane;
+mod identity_prefs;
 mod inline_image;
 mod label_bar;
 mod labels;

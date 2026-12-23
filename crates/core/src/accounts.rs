@@ -103,6 +103,27 @@ impl Account {
         crate::compose::parse_addresses(&raw).unwrap_or_default()
     }
 
+    /// Renames the account's own identity. Online Accounts overwrites the
+    /// name only while it still matches the one it last set.
+    pub fn set_sender_name(&self, name: &str) {
+        if let Some(id) = self.identity_ext() {
+            id.set_name(Some(name).filter(|n| !n.trim().is_empty()));
+            if let Some(source) = self.identity()
+                && let Err(e) = crate::offline::write_source(&source)
+            {
+                glib::g_warning!("salutations", "Cannot save the name: {}", e);
+            }
+        }
+    }
+
+    /// The identity for `alias` (None: the account's own), when it exists.
+    pub fn identity_address(&self, alias: Option<&str>) -> Option<crate::Address> {
+        match alias {
+            None => Some(self.sender()),
+            Some(a) => self.aliases().into_iter().find(|x| x.email.eq_ignore_ascii_case(a)),
+        }
+    }
+
     /// Replaces the aliases; the registry writes the source to disk.
     pub fn set_aliases(&self, aliases: &[crate::Address]) {
         if let Some(id) = self.identity_ext() {

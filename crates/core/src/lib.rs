@@ -39,7 +39,7 @@ use std::path::PathBuf;
 pub use accounts::{Account, mail_accounts, watch_mail_accounts};
 pub use render::{Address, Rendered};
 pub use session::{Role, Session, SpecialFolders, gmail_sent};
-pub use settings::{AttachKey, ComposePrefs, DEFAULT_KEYSERVERS, ImportKeys, Settings, SyncPrefs};
+pub use settings::{AttachKey, ComposePrefs, Crypto, DEFAULT_KEYSERVERS, Follow, Identity, IdentityPrefs, ImportKeys, Settings, Signature, SyncPrefs, alias_of};
 
 pub use camel;
 pub use edataserver;

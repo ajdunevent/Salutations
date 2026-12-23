@@ -18,6 +18,8 @@ const MAIL_APP: &str = "default-mail-app";
 const UNIFIED: &str = "unified-inbox";
 /// Followed by the account UID: one group per account.
 const COMPOSE: &str = "compose:";
+/// Followed by the account UID, "/", and the identity's lowercased address.
+const IDENTITY: &str = "identity:";
 /// Followed by the account UID.
 const SYNC: &str = "sync:";
 /// Followed by the account UID.
@@ -83,18 +85,46 @@ fn download_from_key(k: &str) -> Option<Download> {
     n.parse().ok().filter(|n| *n > 0).map(|n| Download::Within(Window::Last(unit, n)))
 }
 
-/// How an account's new messages start.
+/// An identity's own value, or the default identity's.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum Follow<T> {
+    #[default]
+    Default,
+    Own(T),
+}
+
+impl<T: Clone> Follow<T> {
+    /// The identity's own value, else `default`'s own, else None.
+    fn or(&self, default: &Follow<T>) -> Option<T> {
+        match (self, default) {
+            (Follow::Own(v), _) | (Follow::Default, Follow::Own(v)) => Some(v.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// An identity's signature and where it goes.
 #[derive(Debug, Clone, PartialEq)]
-pub struct ComposePrefs {
-    pub format: crate::compose::Format,
-    pub signature: String,
-    /// The signature for rich text, as HTML; empty uses `signature`.
-    pub signature_html: String,
-    pub include_signature: bool,
+pub struct Signature {
+    pub plain: String,
+    /// For rich text, as HTML; empty uses `plain`.
+    pub html: String,
+    pub include: bool,
     /// The signature goes above the quoted message instead of at the end.
-    pub signature_above: bool,
+    pub above: bool,
+}
+
+impl Default for Signature {
+    fn default() -> Self {
+        Self { plain: String::new(), html: String::new(), include: true, above: false }
+    }
+}
+
+/// An identity's OpenPGP settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Crypto {
     /// Fingerprint of the OpenPGP key that signs; None turns signing,
-    /// encryption, and key sharing off for the account.
+    /// encryption, and key sharing off for the identity.
     pub signing_key: Option<String>,
     /// New messages and forwards start with Sign & Encrypt.
     pub encrypt_new: bool,
@@ -106,15 +136,267 @@ pub struct ComposePrefs {
     pub attach_key: AttachKey,
     /// Days before the signing key expires to start reminding; 0 is never.
     pub expiry_warning_days: u32,
-    /// The signing key's expiry not to remind about again, from
-    /// [`ComposePrefs::expiry_tag`]; at most one.
+}
+
+impl Default for Crypto {
+    fn default() -> Self {
+        Self {
+            signing_key: None,
+            encrypt_new: false,
+            encrypt_replies: true,
+            autocrypt: true,
+            attach_key: AttachKey::Never,
+            expiry_warning_days: 30,
+        }
+    }
+}
+
+/// What one of an account's From identities sends with.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IdentityPrefs {
+    pub format: Follow<crate::compose::Format>,
+    pub signature: Follow<Signature>,
+    pub crypto: Follow<Crypto>,
+}
+
+impl IdentityPrefs {
+    fn own() -> Self {
+        IdentityPrefs {
+            format: Follow::Own(crate::compose::Format::Markdown),
+            signature: Follow::Own(Signature::default()),
+            crypto: Follow::Own(Crypto::default()),
+        }
+    }
+}
+
+/// An identity's settings with the default identity's filled in.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Identity {
+    pub format: crate::compose::Format,
+    pub signature: Signature,
+    pub crypto: Crypto,
+}
+
+impl Identity {
+    pub fn signing_key(&self) -> Option<&str> {
+        self.crypto.signing_key.as_deref()
+    }
+}
+
+/// The alias `from` is for an account whose own address is `own`; None
+/// for the account's own address.
+pub fn alias_of(own: Option<&str>, from: &str) -> Option<String> {
+    let from = from.trim();
+    (!from.is_empty() && !own.is_some_and(|o| o.eq_ignore_ascii_case(from))).then(|| from.to_ascii_lowercase())
+}
+
+/// An identity from `group`. The account's own identity was kept in the
+/// compose group before identities, without the follow keys, as its own.
+fn identity_from(kf: &glib::KeyFile, group: &str) -> IdentityPrefs {
+    let text = |k: &str| kf.string(group, k).map(|s| s.to_string()).unwrap_or_default();
+    let follows = |k: &str| kf.boolean(group, k).unwrap_or(false);
+    let (sd, cd) = (Signature::default(), Crypto::default());
+    IdentityPrefs {
+        format: if follows("format-follows") {
+            Follow::Default
+        } else {
+            Follow::Own(kf.string(group, "format").ok().and_then(|f| crate::compose::Format::from_key(&f)).unwrap_or_default())
+        },
+        signature: if follows("signature-follows") {
+            Follow::Default
+        } else {
+            Follow::Own(Signature {
+                plain: text("signature"),
+                html: text("signature-html"),
+                include: kf.boolean(group, "include-signature").unwrap_or(sd.include),
+                above: kf.boolean(group, "signature-above").unwrap_or(sd.above),
+            })
+        },
+        crypto: if follows("crypto-follows") {
+            Follow::Default
+        } else {
+            Follow::Own(Crypto {
+                signing_key: Some(text("signing-key")).filter(|k| !k.is_empty()),
+                // Before the two switches: "encrypt" was always, on-reply, or never.
+                encrypt_new: kf
+                    .boolean(group, "encrypt-new")
+                    .unwrap_or_else(|_| kf.string(group, "encrypt").is_ok_and(|v| v == "always")),
+                encrypt_replies: kf
+                    .boolean(group, "encrypt-replies")
+                    .unwrap_or_else(|_| kf.string(group, "encrypt").map_or(cd.encrypt_replies, |v| v != "never")),
+                autocrypt: kf.boolean(group, "autocrypt").unwrap_or(cd.autocrypt),
+                attach_key: kf.string(group, "attach-key").ok().and_then(|s| AttachKey::from_key(&s)).unwrap_or(cd.attach_key),
+                expiry_warning_days: kf
+                    .integer(group, "expiry-warning-days")
+                    .ok()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(cd.expiry_warning_days),
+            })
+        },
+    }
+}
+
+fn identity_to(kf: &glib::KeyFile, group: &str, id: &IdentityPrefs) {
+    kf.set_boolean(group, "format-follows", id.format == Follow::Default);
+    if let Follow::Own(f) = &id.format {
+        kf.set_string(group, "format", f.key());
+    }
+    kf.set_boolean(group, "signature-follows", id.signature == Follow::Default);
+    if let Follow::Own(s) = &id.signature {
+        kf.set_string(group, "signature", &s.plain);
+        kf.set_string(group, "signature-html", &s.html);
+        kf.set_boolean(group, "include-signature", s.include);
+        kf.set_boolean(group, "signature-above", s.above);
+    }
+    kf.set_boolean(group, "crypto-follows", id.crypto == Follow::Default);
+    if let Follow::Own(c) = &id.crypto {
+        kf.set_string(group, "signing-key", c.signing_key.as_deref().unwrap_or(""));
+        kf.set_boolean(group, "encrypt-new", c.encrypt_new);
+        kf.set_boolean(group, "encrypt-replies", c.encrypt_replies);
+        kf.set_boolean(group, "autocrypt", c.autocrypt);
+        kf.set_string(group, "attach-key", c.attach_key.key());
+        kf.set_integer(group, "expiry-warning-days", c.expiry_warning_days as i32);
+    }
+}
+
+/// How an account's messages are sent: its From identities.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComposePrefs {
+    /// The account's own identity, whose address comes from Online Accounts.
+    pub own: IdentityPrefs,
+    /// The other identities (the EDS identity's aliases), by lowercased
+    /// address.
+    pub aliases: std::collections::BTreeMap<String, IdentityPrefs>,
+    /// The default identity's lowercased address; None is the account's own.
+    /// The default never follows itself: its values are always its own.
+    pub default_identity: Option<String>,
+    /// The signing keys' expiries not to remind about again, from
+    /// [`ComposePrefs::expiry_tag`]; at most one per key.
     pub quiet_expiries: Vec<String>,
-    /// The last reminder: the key's fingerprint and the day, as
-    /// "FINGERPRINT@YYYY-MM-DD".
+    /// The last reminders: each key's fingerprint and the day, as
+    /// "FINGERPRINT@YYYY-MM-DD", separated by ";".
     pub expiry_reminded: String,
 }
 
 impl ComposePrefs {
+    /// The identity `alias` (None: the account's own); an unknown alias
+    /// follows the default.
+    pub fn entry(&self, alias: Option<&str>) -> IdentityPrefs {
+        match alias {
+            None => self.own.clone(),
+            Some(a) => self.aliases.get(&a.to_ascii_lowercase()).cloned().unwrap_or_default(),
+        }
+    }
+
+    pub fn is_default(&self, alias: Option<&str>) -> bool {
+        self.default_identity.as_deref() == alias.map(str::to_ascii_lowercase).as_deref()
+    }
+
+    /// What `alias` (None: the account's own) sends with.
+    pub fn identity(&self, alias: Option<&str>) -> Identity {
+        let entry = self.entry(alias);
+        let default = self.entry(self.default_identity.as_deref());
+        Identity {
+            format: entry.format.or(&default.format).unwrap_or_default(),
+            signature: entry.signature.or(&default.signature).unwrap_or_default(),
+            crypto: entry.crypto.or(&default.crypto).unwrap_or_default(),
+        }
+    }
+
+    /// What the default identity sends with.
+    pub fn default(&self) -> Identity {
+        self.identity(self.default_identity.as_deref())
+    }
+
+    /// The identity sending from `from` for an account whose own address
+    /// is `own`.
+    pub fn identity_for(&self, own: Option<&str>, from: &str) -> Identity {
+        self.identity(alias_of(own, from).as_deref())
+    }
+
+    /// Every identity, the account's own first, as its alias.
+    fn all(&self) -> impl Iterator<Item = Option<&str>> {
+        std::iter::once(None).chain(self.aliases.keys().map(|a| Some(a.as_str())))
+    }
+
+    /// Whether any identity signs.
+    pub fn any_key(&self) -> bool {
+        self.all().any(|a| self.identity(a).crypto.signing_key.is_some())
+    }
+
+    /// Every signing key the identities use, once each, with the longest
+    /// expiry warning among the identities using it.
+    pub fn signing_keys(&self) -> Vec<(String, u32)> {
+        let mut keys: Vec<(String, u32)> = Vec::new();
+        for a in self.all() {
+            let c = self.identity(a).crypto;
+            let Some(k) = c.signing_key else { continue };
+            match keys.iter_mut().find(|(x, _)| x.eq_ignore_ascii_case(&k)) {
+                Some((_, days)) => *days = (*days).max(c.expiry_warning_days),
+                None => keys.push((k, c.expiry_warning_days)),
+            }
+        }
+        keys
+    }
+
+    fn entry_mut(&mut self, alias: Option<&str>) -> &mut IdentityPrefs {
+        match alias {
+            None => &mut self.own,
+            Some(a) => self.aliases.entry(a.to_ascii_lowercase()).or_default(),
+        }
+    }
+
+    /// `prefs` with what it follows filled in from `from`.
+    fn materialize(prefs: IdentityPrefs, from: &Identity) -> IdentityPrefs {
+        IdentityPrefs {
+            format: Follow::Own(prefs.format.or(&Follow::Own(from.format)).unwrap_or_default()),
+            signature: Follow::Own(prefs.signature.or(&Follow::Own(from.signature.clone())).unwrap_or_default()),
+            crypto: Follow::Own(prefs.crypto.or(&Follow::Own(from.crypto.clone())).unwrap_or_default()),
+        }
+    }
+
+    /// Sets `alias`'s values; the default identity never follows itself.
+    pub fn set_entry(&mut self, alias: Option<&str>, prefs: IdentityPrefs) {
+        let value = if self.is_default(alias) { Self::materialize(prefs, &self.identity(alias)) } else { prefs };
+        *self.entry_mut(alias) = value;
+    }
+
+    /// Makes `alias` (None: the account's own) the default. Values it
+    /// followed are copied from the old default, so nothing it sends
+    /// changes.
+    pub fn set_default(&mut self, alias: Option<&str>) {
+        let current = self.identity(alias);
+        let entry = self.entry(alias);
+        *self.entry_mut(alias) = Self::materialize(entry, &current);
+        self.default_identity = alias.map(str::to_ascii_lowercase);
+    }
+
+    /// Forgets `alias`; when it was the default, the account's own identity
+    /// takes over with the values it followed.
+    pub fn remove_alias(&mut self, alias: &str) {
+        if self.is_default(Some(alias)) {
+            let removed = self.identity(Some(alias));
+            let own = self.own.clone();
+            self.own = Self::materialize(own, &removed);
+            self.default_identity = None;
+        }
+        self.aliases.remove(&alias.to_ascii_lowercase());
+    }
+
+    /// Follows an identity's change of address.
+    pub fn rename_alias(&mut self, old: &str, new: &str) {
+        let (old, new) = (old.to_ascii_lowercase(), new.to_ascii_lowercase());
+        if old == new {
+            return;
+        }
+        if let Some(p) = self.aliases.remove(&old) {
+            self.aliases.insert(new.clone(), p);
+        }
+        if self.default_identity.as_deref() == Some(old.as_str()) {
+            self.default_identity = Some(new);
+        }
+    }
+
     /// `fingerprint` expiring at `until`; a later expiry is a new tag, so
     /// reminders return once the key is extended.
     pub fn expiry_tag(fingerprint: &str, until: i64) -> String {
@@ -131,17 +413,9 @@ impl ComposePrefs {
 impl Default for ComposePrefs {
     fn default() -> Self {
         Self {
-            format: crate::compose::Format::Markdown,
-            signature: String::new(),
-            signature_html: String::new(),
-            include_signature: true,
-            signature_above: false,
-            signing_key: None,
-            encrypt_new: false,
-            encrypt_replies: true,
-            autocrypt: true,
-            attach_key: AttachKey::Never,
-            expiry_warning_days: 30,
+            own: IdentityPrefs::own(),
+            aliases: Default::default(),
+            default_identity: None,
             quiet_expiries: Vec::new(),
             expiry_reminded: String::new(),
         }
@@ -429,32 +703,10 @@ impl Settings {
         }
         for group in kf.groups().iter() {
             let Some(uid) = group.strip_prefix(COMPOSE).filter(|u| !u.is_empty()) else { continue };
-            let d = ComposePrefs::default();
             let prefs = ComposePrefs {
-                format: kf
-                    .string(group, "format")
-                    .ok()
-                    .and_then(|f| crate::compose::Format::from_key(&f))
-                    .unwrap_or(d.format),
-                signature: kf.string(group, "signature").map(|s| s.to_string()).unwrap_or_default(),
-                signature_html: kf.string(group, "signature-html").map(|s| s.to_string()).unwrap_or_default(),
-                include_signature: kf.boolean(group, "include-signature").unwrap_or(d.include_signature),
-                signature_above: kf.boolean(group, "signature-above").unwrap_or(d.signature_above),
-                signing_key: kf.string(group, "signing-key").ok().map(|s| s.to_string()).filter(|s| !s.is_empty()),
-                // Before the two switches: "encrypt" was always, on-reply, or never.
-                encrypt_new: kf
-                    .boolean(group, "encrypt-new")
-                    .unwrap_or_else(|_| kf.string(group, "encrypt").is_ok_and(|v| v == "always")),
-                encrypt_replies: kf
-                    .boolean(group, "encrypt-replies")
-                    .unwrap_or_else(|_| kf.string(group, "encrypt").map_or(d.encrypt_replies, |v| v != "never")),
-                autocrypt: kf.boolean(group, "autocrypt").unwrap_or(d.autocrypt),
-                attach_key: kf.string(group, "attach-key").ok().and_then(|s| AttachKey::from_key(&s)).unwrap_or(d.attach_key),
-                expiry_warning_days: kf
-                    .integer(group, "expiry-warning-days")
-                    .ok()
-                    .and_then(|n| u32::try_from(n).ok())
-                    .unwrap_or(d.expiry_warning_days),
+                own: identity_from(&kf, group),
+                aliases: Default::default(),
+                default_identity: kf.string(group, "default-identity").ok().map(|s| s.to_string()).filter(|s| !s.is_empty()),
                 quiet_expiries: kf
                     .string_list(group, "quiet-expiries")
                     .map(|l| l.iter().map(|s| s.to_string()).filter(|s| !s.is_empty()).collect())
@@ -462,6 +714,11 @@ impl Settings {
                 expiry_reminded: kf.string(group, "expiry-reminded").map(|s| s.to_string()).unwrap_or_default(),
             };
             s.compose.insert(uid.to_string(), prefs);
+        }
+        for group in kf.groups().iter() {
+            let Some((uid, address)) = group.strip_prefix(IDENTITY).and_then(|g| g.split_once('/')) else { continue };
+            let prefs = s.compose.entry(uid.to_string()).or_default();
+            prefs.aliases.insert(address.to_ascii_lowercase(), identity_from(&kf, group));
         }
         if let Some(v) = kf.string(CRYPTO, "import-keys").ok().and_then(|s| ImportKeys::from_key(&s)) {
             s.import_keys = v;
@@ -513,19 +770,13 @@ impl Settings {
         }
         for (uid, p) in &self.compose {
             let group = format!("{COMPOSE}{uid}");
-            kf.set_string(&group, "format", p.format.key());
-            kf.set_string(&group, "signature", &p.signature);
-            kf.set_string(&group, "signature-html", &p.signature_html);
-            kf.set_boolean(&group, "include-signature", p.include_signature);
-            kf.set_boolean(&group, "signature-above", p.signature_above);
-            kf.set_string(&group, "signing-key", p.signing_key.as_deref().unwrap_or(""));
-            kf.set_boolean(&group, "encrypt-new", p.encrypt_new);
-            kf.set_boolean(&group, "encrypt-replies", p.encrypt_replies);
-            kf.set_boolean(&group, "autocrypt", p.autocrypt);
-            kf.set_string(&group, "attach-key", p.attach_key.key());
-            kf.set_integer(&group, "expiry-warning-days", p.expiry_warning_days as i32);
+            identity_to(&kf, &group, &p.own);
+            kf.set_string(&group, "default-identity", p.default_identity.as_deref().unwrap_or(""));
             kf.set_string(&group, "quiet-expiries", &p.quiet_expiries.join(";"));
             kf.set_string(&group, "expiry-reminded", &p.expiry_reminded);
+            for (address, id) in &p.aliases {
+                identity_to(&kf, &format!("{IDENTITY}{uid}/{address}"), id);
+            }
         }
         for (uid, p) in &self.sync {
             let group = format!("{SYNC}{uid}");
@@ -619,6 +870,11 @@ impl Settings {
     }
 
     /// The account's compose preferences, defaults when never set.
+    /// What mail from `from` in the account is sent with.
+    pub fn identity_for(&self, account_uid: &str, own: Option<&str>, from: &str) -> Identity {
+        self.compose_for(account_uid).identity_for(own, from)
+    }
+
     pub fn compose_for(&self, account_uid: &str) -> ComposePrefs {
         self.compose.get(account_uid).cloned().unwrap_or_default()
     }
@@ -709,5 +965,102 @@ mod collapsed_tests {
         back.load_from_data(&text, glib::KeyFileFlags::NONE).unwrap();
         let read: Vec<String> = back.string_list("folders:a", "collapsed").unwrap().iter().map(|s| s.to_string()).collect();
         assert_eq!(read, rows);
+    }
+}
+
+#[cfg(test)]
+mod identities {
+    use super::*;
+    use crate::compose::Format;
+
+    fn sig(s: &str, include: bool) -> Signature {
+        Signature { plain: s.into(), include, ..Default::default() }
+    }
+
+    fn key(k: &str, days: u32) -> Crypto {
+        Crypto { signing_key: Some(k.into()), expiry_warning_days: days, ..Default::default() }
+    }
+
+    fn prefs() -> ComposePrefs {
+        let mut p = ComposePrefs {
+            own: IdentityPrefs {
+                format: Follow::Own(Format::Plain),
+                signature: Follow::Own(sig("own", false)),
+                crypto: Follow::Own(key("AAAA", 30)),
+            },
+            ..Default::default()
+        };
+        p.aliases.insert("a1@a.com".into(), IdentityPrefs::default());
+        p.aliases.insert(
+            "a2@a.com".into(),
+            IdentityPrefs {
+                format: Follow::Default,
+                signature: Follow::Own(sig("two", true)),
+                crypto: Follow::Own(Crypto { encrypt_new: true, ..key("BBBB", 90) }),
+            },
+        );
+        p
+    }
+
+    #[test]
+    fn aliases_follow_the_default() {
+        let p = prefs();
+        let one = p.identity(Some("A1@a.com"));
+        assert_eq!((one.format, one.signing_key()), (Format::Plain, Some("AAAA")));
+        assert_eq!(one.signature, sig("own", false));
+        let two = p.identity_for(Some("a@a.com"), "a2@a.com");
+        assert_eq!((two.format, two.signature.include, two.crypto.encrypt_new), (Format::Plain, true, true));
+        assert_eq!(p.identity_for(Some("a@a.com"), "A@a.com").signature, sig("own", false));
+    }
+
+    #[test]
+    fn a_new_default_keeps_what_it_sent_with() {
+        let mut p = prefs();
+        p.set_default(Some("a1@a.com"));
+        let e = p.entry(Some("a1@a.com"));
+        assert_eq!((e.format, e.signature), (Follow::Own(Format::Plain), Follow::Own(sig("own", false))));
+        p.set_entry(Some("a1@a.com"), IdentityPrefs { signature: Follow::Own(sig("one", true)), ..Default::default() });
+        // The default never follows itself.
+        assert_eq!(p.entry(Some("a1@a.com")).crypto, Follow::Own(key("AAAA", 30)));
+        p.own = IdentityPrefs::default();
+        assert_eq!(p.identity(None).signature, sig("one", true));
+    }
+
+    #[test]
+    fn removing_the_default_hands_back_to_the_account() {
+        let mut p = prefs();
+        p.set_default(Some("a2@a.com"));
+        p.own = IdentityPrefs::default();
+        p.remove_alias("a2@a.com");
+        assert_eq!(p.default_identity, None);
+        assert_eq!(p.identity(None).signature, sig("two", true));
+        assert_eq!(p.identity(None).signing_key(), Some("BBBB"));
+    }
+
+    #[test]
+    fn renaming_moves_the_default() {
+        let mut p = prefs();
+        p.set_default(Some("a2@a.com"));
+        p.rename_alias("a2@a.com", "Two@a.com");
+        assert_eq!(p.default_identity.as_deref(), Some("two@a.com"));
+        assert_eq!(p.identity(Some("two@a.com")).signature, sig("two", true));
+    }
+
+    #[test]
+    fn keys_once_each_with_the_longest_warning() {
+        let mut p = prefs();
+        p.aliases.insert("a3@a.com".into(), IdentityPrefs { crypto: Follow::Own(key("aaaa", 90)), ..Default::default() });
+        assert_eq!(p.signing_keys(), vec![("AAAA".to_string(), 90), ("BBBB".to_string(), 90)]);
+        assert!(p.any_key());
+    }
+
+    #[test]
+    fn saved_and_read_back() {
+        let kf = glib::KeyFile::new();
+        let p = prefs();
+        identity_to(&kf, "g", &p.aliases["a2@a.com"]);
+        identity_to(&kf, "h", &p.aliases["a1@a.com"]);
+        assert_eq!(identity_from(&kf, "g"), p.aliases["a2@a.com"]);
+        assert_eq!(identity_from(&kf, "h"), IdentityPrefs::default());
     }
 }
