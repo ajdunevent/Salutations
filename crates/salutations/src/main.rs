@@ -126,7 +126,6 @@ fn about_dialog() -> adw::AboutDialog {
     d.set_application_icon(APP_ID);
     d.set_version(version);
     d.set_copyright("© 2026 Salutations contributors");
-    d.set_developers(&["AJ Dunevent"]);
     d.set_license_type(gtk::License::Gpl30);
     d.add_link("_Donate", "https://dunevent.net/donate");
     d.add_acknowledgement_section(
@@ -150,13 +149,6 @@ fn about_dialog() -> adw::AboutDialog {
     d.add_acknowledgement_section(
         Some("Icons"),
         &["Adwaita icon theme https://gitlab.gnome.org/GNOME/adwaita-icon-theme"],
-    );
-    d.add_acknowledgement_section(
-        Some("Lessons learned from"),
-        &[
-            "Stamp https://gitlab.gnome.org/jbrummer/stamp",
-            "Convey https://gitlab.gnome.org/donnybeelo/convey",
-        ],
     );
     d.add_legal_section(
         "Camel and EDataServer bindings",
