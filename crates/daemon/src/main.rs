@@ -12,6 +12,7 @@ mod outbox;
 mod people;
 mod placeholder;
 mod status;
+mod update;
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -25,7 +26,9 @@ use salutations_core::{APP_ID, Session, Settings};
 use daemon::Daemon;
 
 /// Starts without a window; used by autostart.
-const BACKGROUND: &str = "--background";
+pub(crate) const BACKGROUND: &str = "--background";
+/// Takes over from a running older version.
+const REPLACE: &str = "--gapplication-replace";
 
 fn main() -> glib::ExitCode {
     salutations_core::debug::init();
@@ -33,10 +36,18 @@ fn main() -> glib::ExitCode {
         eprintln!("Salutations cannot start: {e}");
         return glib::ExitCode::FAILURE;
     }
-    let app = gio::Application::new(Some(APP_ID), gio::ApplicationFlags::HANDLES_COMMAND_LINE);
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let replace = args.iter().any(|a| a == REPLACE);
+    let args: Vec<std::ffi::OsString> = args.into_iter().filter(|a| a != REPLACE).collect();
+    let mut flags = gio::ApplicationFlags::HANDLES_COMMAND_LINE | gio::ApplicationFlags::ALLOW_REPLACEMENT;
+    if replace {
+        flags |= gio::ApplicationFlags::REPLACE;
+    }
+    let app = gio::Application::new(Some(APP_ID), flags);
     let daemon: Rc<RefCell<Option<Rc<Daemon>>>> = Rc::default();
     let d = daemon.clone();
     app.connect_startup(move |app| {
+        lock_data_dir();
         let registry = match SourceRegistry::new_sync(None::<&gio::Cancellable>) {
             Ok(r) => r,
             Err(e) => {
@@ -49,6 +60,7 @@ fn main() -> glib::ExitCode {
         let people = people::People::start(salutations_core::contacts::Contacts::new(&registry));
         let engine = Engine::new(registry, session);
         let this = Daemon::new(app, engine.clone(), people);
+        this.watch_updates();
         engine.start();
         *d.borrow_mut() = Some(this);
     });
@@ -103,8 +115,90 @@ fn main() -> glib::ExitCode {
         }
         stop_sandbox_gnupg();
     });
-    app.run()
+    if !replace && app.register(None::<&gio::Cancellable>).is_ok() && app.is_remote() && take_over(&app) {
+        use std::os::unix::process::CommandExt;
+        if let Ok(exe) = std::env::current_exe() {
+            let e = std::process::Command::new(exe).args(&args[1..]).exec();
+            eprintln!("Salutations cannot restart: {e}");
+        }
+    }
+    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    app.run_with_args(&args)
 }
+
+/// Asks a running older version to quit, so this launch can take over,
+/// and waits for it to let go of the name. Versions without the replace
+/// action cannot be asked and keep serving.
+fn take_over(app: &gio::Application) -> bool {
+    if !app.has_action(update::REPLACE_ACTION) {
+        return false;
+    }
+    let running = app.action_state(update::VERSION_ACTION).and_then(|v| v.get::<String>());
+    if !running.is_none_or(|v| older(&v, env!("CARGO_PKG_VERSION"))) {
+        return false;
+    }
+    app.activate_action(update::REPLACE_ACTION, None);
+    let Some(bus) = app.dbus_connection() else { return false };
+    let _ = bus.flush_sync(None::<&gio::Cancellable>);
+    let deadline = std::time::Instant::now() + update::LAUNCH_WAIT + std::time::Duration::from_secs(1);
+    while std::time::Instant::now() < deadline {
+        let owned = bus
+            .call_sync(
+                Some("org.freedesktop.DBus"),
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                Some(&(APP_ID,).to_variant()),
+                Some(glib::VariantTy::new("(b)").expect("type")),
+                gio::DBusCallFlags::NONE,
+                1000,
+                None::<&gio::Cancellable>,
+            )
+            .ok()
+            .and_then(|r| r.child_value(0).get::<bool>());
+        if owned == Some(false) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+/// Whether version `a` comes before `b`, comparing the numbers in order.
+fn older(a: &str, b: &str) -> bool {
+    let parts = |v: &str| -> Vec<u64> {
+        v.split('.').map(|p| p.chars().take_while(char::is_ascii_digit).collect::<String>().parse().unwrap_or(0)).collect()
+    };
+    let (a, b) = (parts(a), parts(b));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x < y;
+        }
+    }
+    false
+}
+
+/// Waits for a version that is handing over to release Camel's store.
+fn lock_data_dir() {
+    let dir = salutations_core::data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let Ok(file) = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("daemon.lock")) else { return };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(e) => {
+                eprintln!("Salutations' data is still locked by another process: {e}");
+                break;
+            }
+        }
+    }
+    // Held until the process exits.
+    std::mem::forget(file);
+}
+
 
 /// Hands memory glibc keeps after frees back to the system; without it
 /// the process stays as large as its busiest moment.
@@ -118,18 +212,26 @@ pub(crate) fn trim_memory() {
     }
 }
 
-/// In the Flatpak, gpg starts a gpg-agent and scdaemon of its own inside
-/// the sandbox, and they outlive Salutations, keeping the sandbox running.
-/// They serve only this sandbox, so they are stopped on quit. Outside the
-/// Flatpak the agent is the user's, shared with everything else, and is
-/// left alone.
+/// The sandbox's own gpg-agent and scdaemon outlive Salutations and keep
+/// the sandbox running.
 fn stop_sandbox_gnupg() {
-    if !std::path::Path::new("/.flatpak-info").exists() {
-        return;
-    }
     let _ = std::process::Command::new("gpgconf")
         .args(["--kill", "all"])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::older;
+
+    #[test]
+    fn versions_compare_by_number() {
+        assert!(older("0.1.9", "0.1.10"));
+        assert!(older("0.9.1", "0.10.0"));
+        assert!(older("0.9", "0.9.1"));
+        assert!(!older("0.9.2", "0.9.2"));
+        assert!(!older("1.0.0", "0.9.9"));
+    }
 }

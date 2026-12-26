@@ -12,8 +12,6 @@ glib = "0.22"
 gio = "0.22"
 ffi = { package = "camel-sys", path = "../camel-sys" }
 
-[build-dependencies]
-pkg-config = "0.3"
 
 # The generated API newer than 3.56. src/compat.rs covers what Salutations
 # needs from it on any version, without these.

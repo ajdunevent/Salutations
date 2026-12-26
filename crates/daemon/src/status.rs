@@ -21,10 +21,6 @@ pub struct Status {
     twelve_hour: Cell<bool>,
 }
 
-fn sandboxed() -> bool {
-    std::path::Path::new("/.flatpak-info").exists()
-}
-
 fn plural(n: usize, one: &str, many: &str) -> String {
     if n == 1 { format!("1 {one}") } else { format!("{n} {many}") }
 }
@@ -109,9 +105,6 @@ impl Daemon {
     /// Sends the status when it changed, a second after the last change so
     /// a quick sync does not flicker.
     pub(crate) fn update_status(self: &Rc<Self>) {
-        if !sandboxed() {
-            return;
-        }
         if let Some(id) = self.status.pending.borrow_mut().take() {
             id.remove();
         }

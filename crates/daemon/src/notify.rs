@@ -306,6 +306,11 @@ impl Notifier {
 
     /// Withdraws everything before quitting; synchronous, since the
     /// process ends right after.
+    /// Whether any notification is still shown.
+    pub fn shown(&self) -> bool {
+        !self.ids.borrow().is_empty()
+    }
+
     pub fn withdraw_all(&self) {
         let ids: Vec<u32> = self.ids.borrow_mut().drain().map(|(_, v)| v).collect();
         let Some(bus) = self.bus.borrow().clone() else { return };

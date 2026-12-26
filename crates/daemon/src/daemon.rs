@@ -87,6 +87,7 @@ pub struct Daemon {
     quitting: Cell<bool>,
     pub(crate) status: crate::status::Status,
     pub(crate) label_states: RefCell<HashMap<String, Rc<crate::labels::LabelState>>>,
+    pub(crate) update: crate::update::Update,
 }
 
 impl Daemon {
@@ -109,6 +110,7 @@ impl Daemon {
             quitting: Cell::new(false),
             status: Default::default(),
             label_states: RefCell::new(HashMap::new()),
+            update: Default::default(),
         });
         let weak = Rc::downgrade(&this);
         this.engine.connect(move |event| {
@@ -376,6 +378,7 @@ impl Daemon {
         } else {
             self.update_hold();
             crate::trim_memory();
+            self.try_replace();
         }
     }
 
@@ -386,9 +389,15 @@ impl Daemon {
     }
 
     pub fn shutdown(&self) {
-        self.notifier.withdraw_all();
-        // The process exits without freeing the folders, which is when
-        // Camel would save them, so previews set since would be lost.
+        if !self.replacing() {
+            self.notifier.withdraw_all();
+        }
+        self.save_summaries();
+    }
+
+    /// The process exits without freeing the folders, which is when Camel
+    /// would save them, so previews set since would be lost.
+    pub(crate) fn save_summaries(&self) {
         for acct in self.engine.accounts() {
             for folder in acct.store().map(|s| s.dup_opened_folders()).unwrap_or_default() {
                 if let Err(e) = folder.save_summary() {
@@ -922,6 +931,7 @@ impl Daemon {
                 let (f, r) = (camel::InternetAddress::new(), camel::InternetAddress::new());
                 f.decode(&from);
                 r.decode(&to);
+                let _busy = self.busy();
                 send::transmit(&self.engine.session, &a.account, &msg, f, r).await?;
                 Ok(unit)
             }
@@ -929,6 +939,7 @@ impl Daemon {
                 let (uid, text) = args!((String, String));
                 let rule = salutations_core::rules::from_text(&text).ok_or_else(bad)?;
                 let a = self.account(&uid)?;
+                let _busy = self.busy();
                 let matched = self.apply_rule_now(&a, rule).await?;
                 Ok((matched as u32).to_variant())
             }

@@ -66,58 +66,28 @@ agent. Calls and events are listed in `crates/core/src/ipc.rs`;
 GLib errors keep their domain and code across the connection, so
 `matches()` works on either side.
 
+After a Flatpak update the background process keeps running the old
+version. `crates/daemon/src/update.rs` watches `/app/.updated` and, once
+nothing would be cut short (no window, no sending, no notification
+shown, no move or rule run under way), starts the newest version
+through the Flatpak portal's `Spawn` with `--background
+--gapplication-replace`; the new process waits for `daemon.lock` in the
+data directory before opening Camel's store. A launch that finds an
+older version running (its `version` action) asks it to quit through
+the `replace` action and runs itself again as the main process.
+
 Notification pictures are decoded in the background process without
 GTK: PNG through cairo, JPEG through libturbojpeg, and BIMI's SVG through
 librsvg, all from the GNOME runtime.
 
 ## Building and running
 
-EDS 3.56 is the minimum. Camel's C API changed in 3.58 (libcamel is
-.so.64 in 3.56, .so.67 in 3.60, .so.68 in 3.62). The bindings are
-generated from 3.62.1 with 3.56 as the oldest version, so the generated
-API added since then is behind the `v3_58`, `v3_60`, `v3_60_2`, and
-`v3_62` features, which Salutations does not use. The few calls it needs
-whose API changed are in
-`bindings/camel/src/compat.rs`, and the `camel` crate's build script
-picks the 3.56 or 3.58 form from the installed Camel version.
-
-Builds happen in a Fedora toolbox Distrobox of the same release as the
-host, so the binary runs on either. The host needs GNOME Online Accounts
-and `evolution-source-registry`, which Silverblue ships, and at least
-one account in Settings > Online Accounts with Mail switched on.
-
-Inside the container:
-
-```sh
-sudo dnf install evolution-data-server-devel gtk4-devel libadwaita-devel \
-    webkitgtk6.0-devel gtksourceview5-devel libspelling-devel \
-    turbojpeg-devel librsvg2-devel gcc \
-    pkgconf-pkg-config python3
-cargo test -p camel-sys -p edataserver-sys
-cargo build -p salutations -p salutations-daemon
-```
-
-The window binary links GtkSourceView 5 and libspelling (the composer's editor
-and spell checking). The host needs both libraries to run it outside the
-container; `ls /usr/lib64/libgtksourceview-5.so.0 /usr/lib64/libspelling-1.so.2`
-shows whether it has them. Running it inside the container, or the
-Flatpak, avoids that. Then, on the host:
-
-```sh
-~/Projects/Salutations/target/debug/salutations
-```
-
-The background process looks for `salutations-window` next to itself.
-
-On Debian forky and FuriOS (EDS 3.56):
-
-```sh
-sudo apt install libcamel1.2-dev libedataserver1.2-dev libebook1.2-dev \
-    libgtk-4-dev libadwaita-1-dev libwebkitgtk-6.0-dev libsoup-3.0-dev \
-    libgtksourceview-5-dev libspelling-1-dev libturbojpeg0-dev \
-    librsvg2-dev pkgconf gcc rustc cargo
-cargo build -p salutations -p salutations-daemon
-```
+Salutations is built and run only as a Flatpak, with evolution-data-server
+3.62.1 bundled. The bindings are generated from 3.62.1 with 3.56 as the
+oldest version, so the generated API added since then is behind the
+`v3_58`, `v3_60`, `v3_60_2`, and `v3_62` features, which Salutations does
+not use. The few calls it needs whose API changed in 3.58 are declared by
+hand in `bindings/camel/src/compat.rs`.
 
 OpenPGP goes through Camel's GnuPG context, which runs `gpg` with the
 user's keyring. The Flatpak reaches `~/.gnupg` but not the host's agent
@@ -148,10 +118,7 @@ flatpak run net.dunevent.Salutations
 ```
 
 The first build compiles evolution-data-server and takes a while; later
-builds reuse it from `.flatpak-builder`. The Flatpak keeps its own
-settings, caches, and notification state in
-`~/.var/app/net.dunevent.Salutations`, separate from a build run on the
-host.
+builds reuse it from `.flatpak-builder`.
 
 ### Development builds for x86_64 and aarch64
 
@@ -166,20 +133,7 @@ architecture needs QEMU user emulation registered with binfmt_misc, and
 its first run is slow because the bundled libraries compile under
 emulation.
 
-### Desktop file outside Flatpak
-
-Notifications, the dock's unread badge, and GNOME's per-app notification
-settings find the app through its desktop file. Until there is a
-package, install it with the path of the built binary:
-
-```sh
-sed "s|^Exec=salutations|Exec=$HOME/Projects/Salutations/target/debug/salutations|" \
-    crates/salutations/data/net.dunevent.Salutations.desktop \
-    > ~/.local/share/applications/net.dunevent.Salutations.desktop
-```
-
-Remove that file when using the Flatpak: a desktop file in
-`~/.local/share/applications` hides the one the Flatpak exports.
+### Debugging and testing
 
 `SALUTATIONS_ANY_ACCOUNT=1` also lists IMAP accounts that do not come
 from GOA. It exists for testing against hand-written EDS sources.
@@ -187,17 +141,20 @@ from GOA. It exists for testing against hand-written EDS sources.
 stderr; `CAMEL_DEBUG=imapx:io` adds the IMAP traffic.
 
 The two test crates compare every struct layout and constant in the
-bindings against the installed C headers. Run them after every EDS
-update; a failure means the bindings need regenerating. They describe
+bindings against the C headers in the build, so they run in the SDK
+with the bundled EDS. Run them after every EDS update; a failure means
+the bindings need regenerating. They describe
 EDS 3.62 and fail against older headers, whose structs differ; the app
 reads none of the structs that differ.
 
-Camel's state goes to `~/.local/share/salutations` and
-`~/.cache/salutations`; deleting both resets it. The data directory also
+Camel's state goes to `~/.var/app/net.dunevent.Salutations/data/salutations`
+and `~/.var/app/net.dunevent.Salutations/cache/salutations`; deleting both
+resets it. The data directory also
 holds each account's special folders, the messages allowed to load
 remote content, and those whose tracking removal was loosened; the cache
 directory holds remote content and avatars. Preferences and
-remote-content allow lists are in `~/.config/salutations/settings.ini`.
+remote-content allow lists are in
+`~/.var/app/net.dunevent.Salutations/config/salutations/settings.ini`.
 
 ## Regenerating the bindings
 
@@ -256,13 +213,9 @@ These shaped `salutations-core` and the app and apply to all later work.
   and the boxed `CamelFolderThread`, and replaced them with
   `camel_folder_dup_uids()`, `camel_folder_search_sync()`,
   `camel_folder_save_state()`, and a `CamelFolderThread` GObject.
-  `compat.rs` uses whichever the installed Camel has. It also removed
+  `compat.rs` declares the new ones. It also removed
   `camel_folder_get_unread_message_count()`; the folder summary's counts
   replace it.
-- The Camel caches of 3.56 and 3.58+ are not compatible (`folders.db`
-  changed). A cache written by 3.60 makes 3.56 log
-  `camel_db_get_column_ident` criticals; deleting `~/.cache/salutations`
-  fixes it.
 - IMAPX's `camel_folder_transfer_messages_to_sync()` never fills
   `transferred_uids`, even with UIDPLUS. It adds the moved messages to the
   destination's summary from the server's COPYUID answer, so the window
@@ -376,6 +329,4 @@ path has not run against a real account yet.
 The app is tested in the GNOME 51 SDK (GTK 4.24, libadwaita 1.10,
 WebKitGTK 2.54, EDS 3.62.1) on a virtual display, against a local
 Dovecot server through a non-GOA EDS source, with a 3.60.2 source
-registry standing in for a host with an older EDS. The EDS 3.56 path is tested
-the same way with Debian trixie's 3.56.2 Camel, EDataServer, and IMAPX
-provider in place of the SDK's.
+registry standing in for a host with an older EDS.

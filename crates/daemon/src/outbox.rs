@@ -20,7 +20,9 @@ impl Daemon {
             return;
         }
         let (this, acct) = (self.clone(), acct.clone());
+        let busy = self.busy();
         glib::spawn_future_local(async move {
+            let _busy = busy;
             for w in waiting {
                 this.send_waiting(&acct, &w).await;
             }

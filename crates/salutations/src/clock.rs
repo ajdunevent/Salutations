@@ -1,7 +1,6 @@
 //! GNOME's 12- or 24-hour clock setting (`clock-format` in
 //! org.gnome.desktop.interface), read through the desktop settings portal.
-//! A Flatpak cannot read the host's GSettings directly; the portal answers
-//! both inside and outside a sandbox.
+//! A Flatpak cannot read the host's GSettings directly.
 
 use std::cell::{Cell, RefCell};
 

@@ -5,22 +5,15 @@ use std::collections::HashMap;
 use gtk::prelude::*;
 use gtk::{gio, glib};
 
-/// Asks GNOME Settings over D-Bus first, which needs only
-/// `--talk-name=org.gnome.Settings` in a Flatpak, then falls back to
-/// starting `gnome-control-center`, which works outside a sandbox only.
 pub fn open() {
     open_panel("online-accounts");
 }
 
-/// Opens GNOME Settings at `panel`, as `open` does.
+/// Opens GNOME Settings at `panel`.
 pub fn open_panel(panel: &'static str) {
     glib::spawn_future_local(async move {
-        let Err(e) = activate(panel).await else { return };
-        if let Err(e2) = gio::Subprocess::newv(
-            &["gnome-control-center".as_ref(), panel.as_ref()],
-            gio::SubprocessFlags::NONE,
-        ) {
-            glib::g_warning!("salutations", "Cannot open Settings ({}): {}; {}", panel, e, e2);
+        if let Err(e) = activate(panel).await {
+            glib::g_warning!("salutations", "Cannot open Settings ({}): {}", panel, e);
         }
     });
 }

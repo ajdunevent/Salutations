@@ -341,7 +341,9 @@ impl Daemon {
         let path = watch.path.clone();
         let rules: Vec<Rule> = active_rules(acct.uid()).into_iter().filter(|r| r.runs_in(&path)).collect();
         let (this, acct, watch) = (self.clone(), acct.clone(), watch.clone());
+        let busy = self.busy();
         glib::spawn_future_local(async move {
+            let _busy = busy;
             let folder = watch.folder.clone();
             if rules.is_empty() {
                 this.notify_fresh(&acct, &watch, fresh);
@@ -503,7 +505,9 @@ impl Daemon {
         }
         let settings = Settings::get();
         let this = self.clone();
+        let busy = self.busy();
         glib::spawn_future_local(async move {
+            let _busy = busy;
             let Ok(src) = this.folder(acct.uid(), &folder).await else { return };
             let uids = vec![uid];
             let dest = if kind == "junk" {
@@ -541,6 +545,7 @@ impl Daemon {
                 return false;
             }
         };
+        let _busy = self.busy();
         self.expect(acct.uid(), dest, uids.iter().filter_map(|u| message_key(folder, u)));
         let job = Handoff((folder.clone(), to, uids.to_vec()));
         let result = gio::spawn_blocking(move || {

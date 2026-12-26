@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 edition = "2024"
 license = "GPL-3.0-or-later"
-rust-version = "1.88"
+rust-version = "1.89"
 
 # Optimised like release but quick to rebuild; build-aux/dev.sh's default.
 [profile.release-dev]
