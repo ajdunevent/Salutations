@@ -93,6 +93,10 @@ If you would like to support the work,
 Building from source and the technical details are in
 [DEVELOPMENT.md](data/DEVELOPMENT.md).
 
+## AI Disclaimer
+
+This project has relied extensively on AI-assisted development, primarily Anthropic's Claude (various models), under human direction and manual testing.
+
 ## License
 
 Salutations is free software under the GNU General Public License,
