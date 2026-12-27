@@ -32,6 +32,8 @@ pub mod render;
 pub mod rules;
 mod session;
 pub mod settings;
+pub mod stored;
+pub mod subject;
 pub mod verify;
 
 use std::path::PathBuf;

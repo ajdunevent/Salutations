@@ -51,6 +51,7 @@ fn set_list(kf: &glib::KeyFile, account: &str, key: &str, items: &[String]) {
 }
 
 fn save(kf: &glib::KeyFile) {
+    crate::stored::stamp(kf);
     let p = path();
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);

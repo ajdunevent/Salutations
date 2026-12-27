@@ -2,7 +2,7 @@
 
 **Lean mail for GNOME Online Accounts**
 
-![Salutations on the desktop, in light and dark styles](data/screenshots/desktop.png)
+![The inbox, a message, and the composer on a phone](data/screenshots/mobile.png)
 
 Salutations reads and sends mail from the accounts you have already added
 in GNOME Online Accounts. There is nothing else to set up: switch Mail on
@@ -10,7 +10,7 @@ for an account in Settings and it shows up, folders and all.
 
 ## Made for phones as much as desktops
 
-![Salutations on a phone, in light and dark styles](data/screenshots/mobile.png)
+![A conversation on the desktop, in light and dark styles](data/screenshots/desktop.png)
 
 - An adaptive layout: three panes on a wide screen, the message beside or
   below the list, and one pane at a time on a phone.
@@ -54,12 +54,18 @@ for an account in Settings and it shows up, folders and all.
   bodies on the server.
 - Full or compact message headers, folded quotes, printing, and saving
   messages as files.
+- Attached photos open in a built-in viewer: swipe or use the arrow keys
+  to go through every image in the message, pinch or scroll to zoom, and
+  watch animated GIFs and WebPs play.
 - Avatars from your address book, OpenPGP photo IDs, and the `Face:` and
   `X-Face:` headers; Libravatar and Gravatar if you turn them on.
 
 ## Writing
 
-- Plain text, or Markdown sent as formatted mail.
+- Rich text, plain text, or Markdown sent as formatted mail.
+- Identities for every address you send from, each with its own name,
+  signature, format, and encryption key. Replies go out from the address
+  the mail was sent to.
 - Images right in the text, embedded with a button or by dropping them,
   then cropped, scaled, stretched, rotated, or flipped. Large photos are
   sent at the size they are shown, not at full size.

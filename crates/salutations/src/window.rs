@@ -33,6 +33,7 @@ mod import;
 mod keys;
 mod labels;
 mod outbox;
+mod reader;
 mod rule_runner;
 mod unified;
 
@@ -286,6 +287,9 @@ pub struct Window {
     reply_when_shown: RefCell<Option<(camel::Folder, String)>>,
     /// OpenPGP for reading and sending.
     gpg: camel::GpgContext,
+    contact_ctx: RefCell<Option<Rc<crate::contact_menu::Ctx>>>,
+    /// The reader window an action came from, for the dialogs it asks.
+    dialog_host: RefCell<Option<gtk::Widget>>,
     /// The split view, or the pane with the message below the list.
     layout: gtk::Stack,
     paned: gtk::Paned,
@@ -614,6 +618,7 @@ impl Window {
             let viewer_buttons = ActionButtons::new();
             viewer_header.pack_start(&viewer_buttons.start);
             let more = gio::Menu::new();
+            more.append(Some("_Open in new window"), Some("win.pop-out"));
             more.append(Some("_Print…"), Some("win.print"));
             more.append(Some("_Save as file…"), Some("win.save-message"));
             more.append(Some("Create _rule…"), Some("win.create-rule"));
@@ -835,6 +840,8 @@ impl Window {
                 compose_float,
                 reply_when_shown: RefCell::new(None),
                 gpg: gpg.clone(),
+                contact_ctx: RefCell::new(None),
+                dialog_host: RefCell::new(None),
                 layout,
                 paned,
                 list_page,
@@ -945,6 +952,8 @@ impl Window {
         let weak = Rc::downgrade(self);
         let w = Rc::downgrade(self);
         self.list.set_hidden_filter(move |folder, uid| w.upgrade().is_some_and(|this| this.is_hidden(folder, uid)));
+        let w = Rc::downgrade(self);
+        self.list.set_folder_lookup(move |account, full| w.upgrade()?.folder_location(account, full));
         self.list.connect_open(move |target| {
             let Some(this) = weak.upgrade() else { return };
             this.cancel_read_timer();
@@ -953,6 +962,7 @@ impl Window {
                 Some((folder, uid)) => {
                     // Selecting a message saves and closes the composer.
                     this.close_composer();
+                    this.show_location(&folder);
                     this.viewer.show(folder, uid);
                     if this.inner.is_collapsed() {
                         this.inner.set_show_content(true);
@@ -1002,6 +1012,7 @@ impl Window {
             this.close_composer();
             this.cancel_read_timer();
             this.list.unselect();
+            this.show_location(&folder);
             this.viewer.show(folder, uid);
             if this.inner.is_collapsed() {
                 this.inner.set_show_content(true);
@@ -1035,6 +1046,7 @@ impl Window {
                 }),
             });
             self.viewer.set_contact_ctx(ctx.clone());
+            *self.contact_ctx.borrow_mut() = Some(ctx.clone());
             self.composer.set_contact_ctx(ctx);
         }
         self.connect_labels();
@@ -1310,6 +1322,14 @@ impl Window {
             }
         });
         win.add_action(&create_rule);
+        let weak = Rc::downgrade(self);
+        let pop_out = gio::SimpleAction::new("pop-out", None);
+        pop_out.connect_activate(move |_, _| {
+            if let Some(this) = weak.upgrade() {
+                this.pop_out();
+            }
+        });
+        win.add_action(&pop_out);
         for (name, f) in [("print", Viewer::print as fn(&Viewer)), ("save-message", Viewer::save_message)] {
             let weak = Rc::downgrade(self);
             let action = gio::SimpleAction::new(name, None);
@@ -1624,7 +1644,8 @@ impl Window {
                     }
                 }
                 engine::Event::Paused(_) => this.update_pause_banner(),
-                engine::Event::InboxReady(_) | engine::Event::Synced(_) | engine::Event::Previews { .. } => {}
+                engine::Event::Synced(uid) => this.list.refresh_related(uid),
+                engine::Event::InboxReady(_) | engine::Event::Previews { .. } => {}
             }
         });
         // At startup each cached tree waits until the folder it opens is
@@ -1903,8 +1924,7 @@ impl Window {
             this.list.set_in_archive(archive.as_deref() == folder.full_name().as_deref());
             this.list.set_read_only(ctl.account.read_only_folder(&obj.full_name()));
             let start = std::time::Instant::now();
-            this.list.set_folder(Some(&folder), ctl.account.address());
-            this.report_shown();
+            this.list.set_folder(Some(&folder), ctl.account.own_addresses());
             this.update_filter();
             crate::debug::log(&format!("{}: {} listed in {:.2} s", ctl.account.uid, obj.full_name(), start.elapsed().as_secs_f64()));
             if let Some(s) = folder.folder_summary() {
@@ -1919,6 +1939,7 @@ impl Window {
                 unified: false,
                 labels: false,
             });
+            this.report_shown();
             this.update_label_bar();
             this.update_pause_banner();
             this.update_empty_banner();
@@ -2139,10 +2160,7 @@ impl Window {
                 self.window.present();
                 self.compose_external(salutations_core::mailto::parse(&link));
             }
-            Request::Import(paths) => {
-                self.window.present();
-                self.import_files(paths.iter().map(gio::File::for_path).collect(), None);
-            }
+            Request::Open(paths) => self.open_files(paths.iter().map(gio::File::for_path).collect()),
             Request::Notification(kind, account, folder, uid) => {
                 let action = match kind.as_str() {
                     "open" => NoteAction::Open { account, folder, uid },
@@ -2162,6 +2180,7 @@ impl Window {
             Request::Toast(text) => self.toast(&text, false),
             Request::Labels(account) => self.labels_changed(&account),
             Request::LabelsLoaded(account) => self.labels_loaded(&account),
+            Request::Related(account) => self.list.refresh_related(&account),
             // The open folder keeps its own count, which leaves out
             // messages whose move is waiting.
             Request::Unread(account, folder, n) => {
@@ -2269,6 +2288,23 @@ impl Window {
         let Some(account) = self.account_of(folder) else { return false };
         let drafts = account.eng.special().as_ref().and_then(|s| s.drafts.clone());
         drafts.is_some() && folder.full_name().map(|n| n.to_string()) == drafts
+    }
+
+    /// A folder's path and folder-pane icon.
+    fn folder_location(&self, account: &str, full: &str) -> Option<(String, String)> {
+        let ctl = self.accounts.borrow().iter().find(|c| c.account.uid == account).cloned()?;
+        let icon = ctl.obj.find(full).map_or_else(|| "folder-symbolic".to_string(), |o| o.icon_name());
+        let path = folder_paths(&ctl).into_iter().find(|(f, _)| f == full).map_or_else(|| full.to_string(), |(_, p)| p);
+        Some((path, icon))
+    }
+
+    /// The reading pane names the message's folder when the list shows
+    /// another one.
+    fn show_location(&self, folder: &camel::Folder) {
+        let full = folder.full_name().map(|n| n.to_string()).unwrap_or_default();
+        let here = self.list.shows(folder);
+        let location = (!here).then(|| self.folder_location(folder.account_uid(), &full)).flatten();
+        self.viewer.set_location(location.as_ref().map(|(p, i)| (p.as_str(), i.as_str())));
     }
 
     fn account_of(&self, folder: &camel::Folder) -> Option<Rc<AccountCtl>> {
@@ -2738,7 +2774,17 @@ impl Window {
         });
     }
 
+    /// Where an action's dialogs go: the reader it came from, else here.
+    fn host(&self) -> gtk::Widget {
+        self.dialog_host.borrow().clone().unwrap_or_else(|| self.window.clone().upcast())
+    }
+
     async fn perform(self: &Rc<Self>, op: Op, t: Target) {
+        self.perform_op(op, t).await;
+        self.dialog_host.borrow_mut().take();
+    }
+
+    async fn perform_op(self: &Rc<Self>, op: Op, t: Target) {
         let n = t.uids.len();
         let flags: Vec<u32> = t.uids.iter().map(|u| t.folder.message_flags(u)).collect();
         match op {
@@ -2791,6 +2837,7 @@ impl Window {
                 self.transfer(&t, &t.account, &archive, "archived").await;
             }
             Op::Junk => {
+                self.message_gone(&t.folder, &t.uids);
                 mark_junk(&t, true);
                 // In Trash it is only marked, for the server's filter.
                 if folder_place(&t.account, &t.folder) == Place::Trash {
@@ -2845,6 +2892,7 @@ impl Window {
                 let here = t.folder.full_name().map(|n| n.to_string());
                 match trash {
                     Some(trash) if here.as_deref() != Some(trash.as_str()) => {
+                        self.message_gone(&t.folder, &t.uids);
                         if Settings::get().read_on_delete {
                             self.mark_read_moving(&t);
                         }
@@ -2855,7 +2903,7 @@ impl Window {
                         self.transfer(&t, &t.account, &trash, "moved to Trash").await;
                     }
                     trash => {
-                        if manage::confirm_permanent(&self.window, n, trash.is_none()).await {
+                        if manage::confirm_permanent(&self.host(), n, trash.is_none()).await {
                             self.delete_permanently(&t).await;
                         }
                     }
@@ -2867,6 +2915,7 @@ impl Window {
                 if t.folder.full_name().as_deref() == Some(trash.as_str()) {
                     return;
                 }
+                self.message_gone(&t.folder, &t.uids);
                 if Settings::get().read_on_delete {
                     self.mark_read_moving(&t);
                 }
@@ -2877,7 +2926,7 @@ impl Window {
                 self.transfer(&t, &t.account, &trash, "moved to Trash").await;
             }
             Op::DeletePermanently => {
-                if manage::confirm_permanent(&self.window, n, false).await {
+                if manage::confirm_permanent(&self.host(), n, false).await {
                     self.delete_permanently(&t).await;
                 }
             }
@@ -2888,7 +2937,7 @@ impl Window {
     /// saves the choice. None when cancelled or on error.
     async fn set_up_archive(self: &Rc<Self>, ctl: &Rc<AccountCtl>) -> Option<String> {
         let store = self.engine.store_for(&ctl.eng).ok()?;
-        let name = match manage::ask_archive_setup(&self.window).await? {
+        let name = match manage::ask_archive_setup(&self.host()).await? {
             manage::ArchiveSetup::Choose => {
                 let special = ctl.eng.special().unwrap_or_default();
                 let skip: Vec<String> = ["INBOX".to_string()]
@@ -2900,7 +2949,7 @@ impl Window {
                     .into_iter()
                     .filter(|c| !skip.iter().any(|s| s.eq_ignore_ascii_case(&c.full_name)))
                     .collect();
-                manage::pick_folder(&self.window, "Archive folder", choices).await?.full_name
+                manage::pick_folder(&self.host(), "Archive folder", choices).await?.full_name
             }
             manage::ArchiveSetup::Create => {
                 const NAME: &str = "Archive";
@@ -3032,6 +3081,9 @@ impl Window {
 
     /// Rebuilds the list if it shows `folder`, and its count.
     fn relist(&self, ctl: &Rc<AccountCtl>, folder: &camel::Folder) {
+        if !self.list.shows(folder) {
+            self.list.refresh_related(&ctl.account.uid);
+        }
         if self.open.borrow().as_ref().is_some_and(|o| o.has(folder)) {
             self.list.reload(self.list.selected_uid());
             self.update_empty_banner();
@@ -3221,11 +3273,18 @@ impl Window {
         }
     }
 
+    /// Trashed, deleted, or marked as junk: image viewers and readers
+    /// showing the messages close.
+    fn message_gone(&self, folder: &camel::Folder, uids: &[String]) {
+        crate::gallery::message_gone(folder, uids);
+        reader::gone(folder, uids);
+    }
+
     /// Moves `uids` from `folder` to `dest` in `dest_account`; returns the
     /// destination folder and the messages' UIDs there, None for any the
     /// server did not report.
     async fn move_on_server(
-        &self,
+        self: &Rc<Self>,
         folder: &camel::Folder,
         uids: &[String],
         dest_account: &Rc<AccountCtl>,
@@ -3243,10 +3302,20 @@ impl Window {
         let before: HashSet<String> = dest_folder.uids().iter().map(|u| u.to_string()).collect();
         let keys: Vec<MessageKey> = uids.iter().filter_map(|u| message_key(folder, u)).collect();
         let (src, to, list) = (folder.clone(), dest_folder.clone(), uids.to_vec());
-        let mut new_uids = gio::spawn_blocking(move || src.transfer_messages_to_sync(&list, &to, delete, None::<&gio::Cancellable>))
+        if delete {
+            reader::moving(folder, uids);
+        }
+        let moved = gio::spawn_blocking(move || src.transfer_messages_to_sync(&list, &to, delete, None::<&gio::Cancellable>))
             .await
             .unwrap_or_else(|_| Err(glib::Error::new(gio::IOErrorEnum::Failed, "Transfer failed")))
-            .map_err(|e| e.message().to_string())?;
+            .map_err(|e| e.message().to_string());
+        let mut new_uids = match moved {
+            Ok(n) => n,
+            Err(e) => {
+                reader::move_failed(folder, uids);
+                return Err(e);
+            }
+        };
         if new_uids.len() != uids.len() || new_uids.iter().any(|u| u.is_none()) {
             let mut keys = keys;
             let found: Vec<Option<String>> = dest_folder
@@ -3264,6 +3333,9 @@ impl Window {
                 .collect();
             new_uids = if found.len() == uids.len() { found } else { vec![None; uids.len()] };
         }
+        if delete {
+            self.reader_moved(folder, uids, &dest_folder, &new_uids);
+        }
         Ok((dest_folder, new_uids))
     }
 
@@ -3271,6 +3343,7 @@ impl Window {
     /// (queued): IMAPX moves messages flagged deleted in other folders to
     /// Trash instead of expunging them when the account has a Trash folder.
     async fn delete_permanently(self: &Rc<Self>, t: &Target) {
+        self.message_gone(&t.folder, &t.uids);
         let trash = t.account.eng.special().as_ref().and_then(|s| s.trash.clone());
         let here = t.folder.full_name().map(|n| n.to_string());
         if let Some(trash) = trash.filter(|trash| here.as_deref() != Some(trash.as_str())) {

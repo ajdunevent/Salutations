@@ -42,6 +42,21 @@ pub fn header_msgid_generate(domain: Option<&str>) -> glib::GString {
     unsafe { from_glib_full(ffi::camel_header_msgid_generate(domain.to_glib_none().0)) }
 }
 
+/// The keywords set on `info`, as Camel spells them.
+pub fn message_info_user_flags(info: &impl glib::prelude::IsA<crate::MessageInfo>) -> Vec<String> {
+    unsafe {
+        let flags = ffi::camel_message_info_dup_user_flags(info.as_ref().to_glib_none().0);
+        if flags.is_null() {
+            return Vec::new();
+        }
+        let out = (0..ffi::camel_named_flags_get_length(flags))
+            .filter_map(|i| Option::<String>::from_glib_none(ffi::camel_named_flags_get(flags, i)))
+            .collect();
+        ffi::camel_named_flags_free(flags);
+        out
+    }
+}
+
 /// Sets or clears an IMAP keyword (a Camel user flag) on a message.
 /// Returns whether it changed.
 #[doc(alias = "camel_message_info_set_user_flag")]

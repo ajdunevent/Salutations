@@ -38,10 +38,16 @@ impl Window {
     /// A new rule for the shown message: for its mailing list when it has
     /// a List-Id, otherwise for its sender.
     pub(super) async fn create_rule(self: &Rc<Self>) {
-        let Some((folder, uid)) = self.viewer.target() else { return };
+        let (viewer, host) = (self.viewer.clone(), self.window.clone().upcast());
+        self.create_rule_from(&viewer, &host).await;
+    }
+
+    /// A rule for `viewer`'s message, asked over `host`.
+    pub(super) async fn create_rule_from(self: &Rc<Self>, viewer: &Rc<Viewer>, host: &gtk::Widget) {
+        let Some((folder, uid)) = viewer.target() else { return };
         let Some(ctl) = self.account_of(&folder) else { return };
         let from = folder.message_info(&uid).map(|i| address_list(&i.from().unwrap_or_default())).unwrap_or_default();
-        let list = self.viewer.message().and_then(|m| m.header("List-Id")).map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
+        let list = viewer.message().and_then(|m| m.header("List-Id")).map(|h| h.trim().to_string()).filter(|h| !h.is_empty());
         let text = |field, op, value: String| Condition::Text { field, header: String::new(), op, value };
         let rule = match (list, from.first()) {
             (Some(list), _) => {
@@ -62,7 +68,7 @@ impl Window {
             },
             (None, None) => Rule::default(),
         };
-        let Edit::Save(rule) = rule_editor::edit(&self.window, &ctl.account.uid, &folder_paths(&ctl), rule, false).await else { return };
+        let Edit::Save(rule) = rule_editor::edit(host, &ctl.account.uid, &folder_paths(&ctl), rule, false).await else { return };
         let account = ctl.account.uid.clone();
         rule_editor::append(&account, rule.clone());
         let weak = Rc::downgrade(self);
@@ -70,6 +76,6 @@ impl Window {
             let (Some(this), uid) = (weak.upgrade(), uid.to_string()) else { return };
             glib::spawn_future_local(async move { this.apply_rule_now(&uid, rule).await });
         });
-        rule_editor::offer_apply(&self.window, &account, rule, &apply).await;
+        rule_editor::offer_apply(host, &account, rule, &apply).await;
     }
 }

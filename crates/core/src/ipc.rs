@@ -50,7 +50,17 @@ pub struct Info {
 }
 
 /// User flags the window reads.
-pub const USER_FLAGS: [&str; 2] = ["$Forwarded", "$Junk"];
+pub const USER_FLAGS: [&str; 3] = ["$Forwarded", "$Junk", crate::verify::IMPORTED_KEYWORD];
+
+/// The `USER_FLAGS` among `keywords`, spelled as in `USER_FLAGS`. IMAP keywords
+/// ignore case; Camel's lookups do not.
+fn known_flags(keywords: &[String]) -> Vec<String> {
+    USER_FLAGS
+        .iter()
+        .filter(|f| keywords.iter().any(|k| k.eq_ignore_ascii_case(f)))
+        .map(|f| f.to_string())
+        .collect()
+}
 
 impl Info {
     pub fn from_camel(info: &camel::MessageInfo) -> Option<Info> {
@@ -59,7 +69,7 @@ impl Info {
         Some(Info {
             uid: info.uid()?.to_string(),
             flags: info.flags(),
-            user_flags: USER_FLAGS.iter().filter(|f| camel::message_info_user_flag(info, f)).map(|f| f.to_string()).collect(),
+            user_flags: known_flags(&camel::message_info_user_flags(info)),
             from: s(info.from()),
             to: s(info.to()),
             cc: s(info.cc()),
@@ -299,6 +309,13 @@ pub fn unit() -> glib::Variant {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn keywords_ignore_case() {
+        let k = |s: &[&str]| s.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(super::known_flags(&k(&["$forwarded", "Custom", "$IMPORTED"])), ["$Forwarded", "$imported"]);
+        assert!(super::known_flags(&[]).is_empty());
+    }
+
     use super::*;
 
     #[test]
@@ -309,3 +326,4 @@ mod tests {
         assert_eq!(e.message(), "Timeout was reached");
     }
 }
+

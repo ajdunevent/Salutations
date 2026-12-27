@@ -69,6 +69,7 @@ impl Daemon {
                 forget(&w.message_id);
                 self.file_sent(acct, &sent).await;
                 self.delete_draft(acct, &folder, &w.uid).await;
+                self.related_changed(acct, true);
                 self.emit("toast", "Message sent".to_variant());
             }
             Err(e) => {
@@ -99,7 +100,7 @@ impl Daemon {
         }
         let Some(sent) = acct.special().and_then(|s| s.sent) else { return };
         let result = match self.folder(acct.uid(), &sent).await {
-            Ok(folder) => send::append(&folder, msg, SEEN).await.map(|_| ()),
+            Ok(folder) => send::append(&folder, msg, SEEN, Vec::new()).await.map(|_| ()),
             Err(e) => Err(e),
         };
         if let Err(e) = result {

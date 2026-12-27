@@ -10,6 +10,8 @@ mod folder_object;
 mod folder_prefs;
 mod fit_stack;
 mod folder_pane;
+mod gallery;
+mod glycin;
 mod identity_prefs;
 mod inline_image;
 mod label_bar;
@@ -46,6 +48,8 @@ use salutations_core::edataserver::SourceRegistry;
 
 /// The window process, started by the background process (the
 /// `salutations` command), which it talks to over a private connection.
+const READER_ENV: &str = "SALUTATIONS_READER";
+
 fn main() -> glib::ExitCode {
     bionic_tls::reserve();
     debug::init();
@@ -61,6 +65,9 @@ fn main() -> glib::ExitCode {
         .flags(gio::ApplicationFlags::NON_UNIQUE)
         .build();
     let main: Rc<RefCell<Option<Rc<window::Window>>>> = Rc::default();
+    // Started to open files: the main window stays hidden until asked for.
+    let readers_only = std::env::var_os(READER_ENV).is_some();
+    unsafe { std::env::remove_var(READER_ENV) };
     app.connect_startup(|app| {
         viewer::register_cid_scheme();
         viewer::clear_opened_attachments();
@@ -90,8 +97,10 @@ fn main() -> glib::ExitCode {
                 }
             };
             let w = window::Window::new(&app, registry);
-            w.window.present();
-            default_app::first_run(&w.window);
+            if !readers_only {
+                w.window.present();
+                default_app::first_run(&w.window);
+            }
             *m.borrow_mut() = Some(w);
         });
     });

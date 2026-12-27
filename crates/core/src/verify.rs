@@ -32,6 +32,45 @@ impl Verification {
     }
 }
 
+/// Imported messages keep their `Authentication-Results` under this name,
+/// so no client trusts them.
+pub const IMPORTED: &str = "X-Original-Authentication-Results";
+
+/// The keyword RFC 9979 registers for imported messages.
+pub const IMPORTED_KEYWORD: &str = "$imported";
+
+/// A DMARC failure recorded in an imported message's renamed header. Only
+/// the failure is kept: passes and domains there are anyone's to write.
+pub fn imported_failure(header: &str) -> Option<Verification> {
+    let v = parse(header);
+    v.failed().then(|| Verification { dmarc: v.dmarc, from_domain: v.from_domain, ..Default::default() })
+}
+
+/// `raw` with every `Authentication-Results` header renamed to `IMPORTED`,
+/// in place, so their order is kept.
+pub fn rename_for_import(raw: &[u8]) -> Vec<u8> {
+    const NAME: &[u8] = b"authentication-results:";
+    let mut out = Vec::with_capacity(raw.len() + 64);
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let end = rest.iter().position(|&b| b == b'\n').map_or(rest.len(), |i| i + 1);
+        let line = &rest[..end];
+        if line == b"\n" || line == b"\r\n" {
+            out.extend_from_slice(rest);
+            break;
+        }
+        if line.len() >= NAME.len() && line[..NAME.len()].eq_ignore_ascii_case(NAME) {
+            out.extend_from_slice(IMPORTED.as_bytes());
+            out.push(b':');
+            out.extend_from_slice(&line[NAME.len()..]);
+        } else {
+            out.extend_from_slice(line);
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
 /// Removes RFC 5322 comments, which may nest.
 fn strip_comments(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -110,6 +149,25 @@ pub fn parse(header: &str) -> Verification {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn import_renames_only_header_fields() {
+        let raw = b"Authentication-Results: mx.example; dmarc=pass\r\n header.from=a.example\r\nauthentication-results: x; spf=pass\r\nSubject: Authentication-Results: no\r\n\r\nAuthentication-Results: body\r\n";
+        let out = String::from_utf8(rename_for_import(raw)).unwrap();
+        assert_eq!(
+            out,
+            "X-Original-Authentication-Results: mx.example; dmarc=pass\r\n header.from=a.example\r\nX-Original-Authentication-Results: x; spf=pass\r\nSubject: Authentication-Results: no\r\n\r\nAuthentication-Results: body\r\n"
+        );
+    }
+
+    #[test]
+    fn imported_keeps_only_failures() {
+        assert_eq!(imported_failure("mx; dmarc=pass header.from=a.example; dkim=pass header.d=a.example"), None);
+        let v = imported_failure("mx; dmarc=fail header.from=a.example; dkim=pass header.d=b.example").unwrap();
+        assert!(v.failed());
+        assert_eq!(v.from_domain.as_deref(), Some("a.example"));
+        assert!(v.signed_by.is_empty());
+    }
+
     use super::*;
 
     #[test]

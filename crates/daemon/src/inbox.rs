@@ -87,6 +87,7 @@ fn save_last_uid(account: &str, folder: &str, uid: Option<u64>) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    salutations_core::stored::stamp(&kf);
     if let Err(e) = kf.save_to_file(&path) {
         glib::g_warning!("salutations", "Cannot save notification state: {}", e);
     }
@@ -108,6 +109,7 @@ pub(crate) fn rename_state(account: &str, old: &str, new: &str) {
             kf.set_uint64(account, &state_key(&renamed), v);
         }
     }
+    salutations_core::stored::stamp(&kf);
     let _ = kf.save_to_file(&path);
 }
 

@@ -74,18 +74,23 @@ pub trait FolderExtManual: IsA<Folder> + 'static {
         unsafe { crate::compat::state_filename(self.as_ref().to_glib_none().0) }
     }
 
-    /// Appends `message` with the message `flags` set. Blocks. Returns the
-    /// new UID where the server reported it (IMAP UIDPLUS).
+    /// Appends `message` with the message `flags` and `keywords` set.
+    /// Blocks. Returns the new UID where the server reported it (IMAP
+    /// UIDPLUS).
     #[doc(alias = "camel_folder_append_message_sync")]
     fn append_message_sync(
         &self,
         message: &impl IsA<crate::MimeMessage>,
         flags: u32,
+        keywords: &[&str],
         cancellable: Option<&impl IsA<gio::Cancellable>>,
     ) -> Result<Option<String>, glib::Error> {
         unsafe {
             let info = ffi::camel_message_info_new(std::ptr::null_mut());
             ffi::camel_message_info_set_flags(info, flags, flags);
+            for k in keywords {
+                ffi::camel_message_info_set_user_flag(info, k.to_glib_none().0, glib::ffi::GTRUE);
+            }
             let mut uid = std::ptr::null_mut();
             let mut error = std::ptr::null_mut();
             let ok = ffi::camel_folder_append_message_sync(

@@ -201,7 +201,7 @@ impl Window {
                 .iter()
                 .map(|(ctl, folder, _)| Source {
                     folder: folder.clone(),
-                    own: ctl.account.address(),
+                    own: ctl.account.own_addresses(),
                     label: Some(ctl.account.display_name()),
                 })
                 .collect();

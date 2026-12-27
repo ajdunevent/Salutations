@@ -99,7 +99,8 @@ pub enum Request {
     Present,
     /// A `mailto:` link, or empty for a new message.
     Compose(String),
-    Import(Vec<String>),
+    /// `.eml` files to open in readers.
+    Open(Vec<String>),
     /// A notification's button: kind, account, folder, message.
     Notification(String, String, String, String),
     /// A watched folder's unread count: account, folder, count.
@@ -112,6 +113,8 @@ pub enum Request {
     /// The account's label catalog was read; copies known before may be
     /// missing.
     LabelsLoaded(String),
+    /// Folders the shown threads look in were refreshed.
+    Related(String),
 }
 
 /// Connects on the socket the background process handed over.
@@ -400,8 +403,13 @@ impl Engine {
                 }
             }
             "present" => self.request(Request::Present),
+            "quit" => {
+                if let Some(app) = gio::Application::default() {
+                    app.activate_action("quit", None);
+                }
+            }
             "compose" => self.request(Request::Compose(data.get::<String>().unwrap_or_default())),
-            "import" => self.request(Request::Import(data.get::<Vec<String>>().unwrap_or_default())),
+            "open" => self.request(Request::Open(data.get::<Vec<String>>().unwrap_or_default())),
             "notification" => {
                 if let Some((k, a, f, u)) = data.get::<(String, String, String, String)>() {
                     self.request(Request::Notification(k, a, f, u));
@@ -417,6 +425,11 @@ impl Engine {
                 if let Some((account, list)) = data.get::<(String, Vec<(u64, Vec<(u32, String)>)>)>() {
                     note_copies(&account, list);
                     self.request(Request::Labels(account));
+                }
+            }
+            "related" => {
+                if let Some(account) = data.get::<String>() {
+                    self.request(Request::Related(account));
                 }
             }
             "labels_loaded" => {
@@ -873,9 +886,15 @@ impl Folder {
 
     /// Appends `msg` with `flags`; the new UID when the server reports it.
     pub async fn append(&self, msg: &Real, flags: u32) -> Result<Option<String>, glib::Error> {
+        self.append_with(msg, flags, &[]).await
+    }
+
+    /// As `append`, with IMAP keywords set too.
+    pub async fn append_with(&self, msg: &Real, flags: u32, keywords: &[&str]) -> Result<Option<String>, glib::Error> {
         let bytes = mime_bytes(msg)?;
         let (a, n) = self.ids();
-        let v = call("append", args((a, n, glib::Variant::array_from_fixed_array(&bytes), flags))).await?;
+        let keywords: Vec<String> = keywords.iter().map(|k| k.to_string()).collect();
+        let v = call("append", args((a, n, glib::Variant::array_from_fixed_array(&bytes), flags, keywords))).await?;
         Ok(v.get::<String>().filter(|u| !u.is_empty()))
     }
 
@@ -1011,6 +1030,14 @@ pub fn thread_folder(folder: &Folder) -> Vec<ThreadNode> {
         Some(ThreadNode { info: f.message_info(&t.uid)?, children: t.children.iter().filter_map(|c| conv(f, c)).collect() })
     }
     threads.iter().filter_map(|t| conv(folder, t)).collect()
+}
+
+/// Messages of `folder`'s threads held in the account's other folders, as
+/// (thread root UID, folder, role, summary); see the daemon's `related`.
+pub type Related = (String, String, String, ipc::Info);
+
+pub async fn related(folder: &Folder) -> Vec<Related> {
+    call("related", args(folder.ids())).await.ok().and_then(|v| v.get()).unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

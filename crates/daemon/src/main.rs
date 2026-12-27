@@ -11,6 +11,7 @@ mod notify;
 mod outbox;
 mod people;
 mod placeholder;
+mod related;
 mod status;
 mod update;
 
@@ -61,6 +62,13 @@ fn main() -> glib::ExitCode {
         let engine = Engine::new(registry, session);
         let this = Daemon::new(app, engine.clone(), people);
         this.watch_updates();
+        this.export_quit();
+        let weak = std::rc::Rc::downgrade(&this);
+        on_termination(Box::new(move || {
+            if let Some(d) = weak.upgrade() {
+                d.app_quit();
+            }
+        }));
         engine.start();
         *d.borrow_mut() = Some(this);
     });
@@ -95,6 +103,11 @@ fn main() -> glib::ExitCode {
             }
         }
         let starting = first.replace(false);
+        files.retain(|f| !f.is_empty());
+        if !files.is_empty() && compose.is_none() && !background {
+            d.open_files(files);
+            return glib::ExitCode::SUCCESS;
+        }
         let hidden = background && starting && Settings::get().run_in_background;
         if !hidden && !(background && !starting) {
             d.show_window();
@@ -102,9 +115,8 @@ fn main() -> glib::ExitCode {
         if let Some(link) = compose {
             d.emit("compose", link.to_variant());
         }
-        files.retain(|f| !f.is_empty());
         if !files.is_empty() {
-            d.emit("import", files.to_variant());
+            d.emit("open", files.to_variant());
         }
         glib::ExitCode::SUCCESS
     });
@@ -233,5 +245,28 @@ mod tests {
         assert!(older("0.9", "0.9.1"));
         assert!(!older("0.9.2", "0.9.2"));
         assert!(!older("1.0.0", "0.9.9"));
+    }
+}
+
+unsafe extern "C" {
+    fn g_unix_signal_add_full(
+        priority: std::ffi::c_int,
+        signum: std::ffi::c_int,
+        handler: glib::ffi::GSourceFunc,
+        data: glib::ffi::gpointer,
+        notify: glib::ffi::GDestroyNotify,
+    ) -> std::ffi::c_uint;
+}
+
+/// Runs `f` on the main loop for SIGHUP, SIGINT, and SIGTERM (the same
+/// numbers on every Linux architecture). glib-rs 0.22 has no wrapper.
+fn on_termination(f: Box<dyn Fn()>) {
+    unsafe extern "C" fn call(data: glib::ffi::gpointer) -> glib::ffi::gboolean {
+        unsafe { (*(data as *const Box<dyn Fn()>))() };
+        glib::ffi::GTRUE
+    }
+    let data = Box::into_raw(Box::new(f)) as glib::ffi::gpointer;
+    for signum in [1, 2, 15] {
+        unsafe { g_unix_signal_add_full(glib::ffi::G_PRIORITY_DEFAULT, signum, Some(call), data, None) };
     }
 }

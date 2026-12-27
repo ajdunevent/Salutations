@@ -261,7 +261,7 @@ impl Window {
         choices: Vec<FolderChoice>,
         source: &Rc<AccountCtl>,
     ) -> Option<(Rc<AccountCtl>, String, String)> {
-        match manage::pick_folder_or_new(&self.window, title, choices).await? {
+        match manage::pick_folder_or_new(&self.host(), title, choices).await? {
             manage::Picked::Folder(dest) => {
                 let account = self.ctl_of(&dest.account)?;
                 Some((account, dest.full_name, dest.path))

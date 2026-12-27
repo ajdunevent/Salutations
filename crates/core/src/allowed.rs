@@ -19,7 +19,7 @@ fn with<R>(f: impl FnOnce(&mut Vec<String>) -> R) -> R {
     let mut guard = IDS.lock().unwrap();
     let ids = guard.get_or_insert_with(|| {
         std::fs::read_to_string(path())
-            .map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect())
+            .map(|s| crate::stored::lines(&s).filter(|l| !l.is_empty()).map(str::to_string).collect())
             .unwrap_or_default()
     });
     f(ids)
@@ -30,8 +30,11 @@ fn save(ids: &[String]) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let mut text = ids.join("\n");
-    text.push('\n');
+    let mut text = crate::stored::HEADER.to_string();
+    for id in ids {
+        text.push_str(id);
+        text.push('\n');
+    }
     if let Err(e) = std::fs::write(&p, text) {
         glib::g_warning!("salutations", "Cannot save {}: {}", p.display(), e);
     }
@@ -90,7 +93,7 @@ fn with_loosened<R>(f: impl FnOnce(&mut Vec<(String, crate::remote::Strip)>) -> 
     let list = guard.get_or_insert_with(|| {
         std::fs::read_to_string(loosened_path())
             .map(|s| {
-                s.lines()
+                crate::stored::lines(&s)
                     .filter_map(|l| {
                         let (level, id) = l.split_once(' ')?;
                         let level = match level {
@@ -123,7 +126,7 @@ pub fn set_strip_level(message_id: &str, level: crate::remote::Strip) {
         if list.len() > LIMIT {
             list.drain(..list.len() - LIMIT);
         }
-        let mut text = String::new();
+        let mut text = crate::stored::HEADER.to_string();
         for (id, level) in list.iter() {
             text.push_str(if *level == Strip::Address { "address " } else { "nothing " });
             text.push_str(id);

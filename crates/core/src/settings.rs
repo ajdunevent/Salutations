@@ -801,6 +801,7 @@ impl Settings {
         }
         kf.set_string(CRYPTO, "import-keys", self.import_keys.key());
         kf.set_value(CRYPTO, "keyservers", &raw_list(&self.keyservers));
+        crate::stored::stamp(&kf);
         let p = path();
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);

@@ -88,7 +88,10 @@ pub fn render_with(msg: &MimeMessage, body: Option<&MimePart>) -> Rendered {
         is_plain: true,
         follows_theme: true,
         has_remote: false,
-        verification: msg.header("Authentication-Results").map(|h| crate::verify::parse(&h)),
+        verification: match msg.header("Authentication-Results") {
+            Some(h) => Some(crate::verify::parse(&h)),
+            None => msg.header(crate::verify::IMPORTED).and_then(|h| crate::verify::imported_failure(&h)),
+        },
         message_id: msg.message_id().map(|m| m.trim_matches(['<', '>', ' ']).to_string()).filter(|m| !m.is_empty()),
         important: crate::compose::is_important(msg.header("Importance").as_deref(), msg.header("X-Priority").as_deref()),
         face: msg

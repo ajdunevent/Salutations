@@ -25,25 +25,53 @@ const REVEAL_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 /// reveal whatever the delay.
 const HIDDEN_OPACITY: f64 = 1.0 / 255.0;
 
-thread_local! {
+/// What a viewer's web view may load, looked up by the scheme handlers
+/// from the requesting view, since several viewers share the web context.
+struct PageState {
     /// The message whose `cid:` parts the web view may load.
-    static SHOWN: RefCell<Option<camel::MimeMessage>> = const { RefCell::new(None) };
+    shown: Option<camel::MimeMessage>,
     /// Its decrypted content, where `cid:` parts of encrypted mail are.
-    static SHOWN_BODY: RefCell<Option<camel::MimePart>> = const { RefCell::new(None) };
+    body: Option<camel::MimePart>,
     /// Remote content is allowed for the shown message, so its rewritten
     /// URIs may be fetched.
-    static REMOTE_ALLOWED: Cell<bool> = const { Cell::new(false) };
+    remote_allowed: bool,
     /// What is removed from the shown message's remote addresses, and the
     /// address of the account it arrived in.
-    static STRIP: RefCell<(remote::Strip, Option<String>)> = const { RefCell::new((remote::Strip::Nothing, None)) };
+    strip: (remote::Strip, Option<String>),
     /// Counts loaded pages, so a late failure from an earlier page is not
     /// put on the current one.
-    static PAGE: Cell<u64> = const { Cell::new(0) };
+    page: u64,
     /// Loads of the current page that failed after removal: of tracking
     /// parameters, of the address.
-    static STRIP_FAILED: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    strip_failed: (bool, bool),
     /// Shows the banner's offer to loosen removal after such a failure.
-    static ON_STRIP_FAILED: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    on_strip_failed: Option<Rc<dyn Fn()>>,
+}
+
+impl Default for PageState {
+    fn default() -> Self {
+        PageState {
+            shown: None,
+            body: None,
+            remote_allowed: false,
+            strip: (remote::Strip::Nothing, None),
+            page: 0,
+            strip_failed: (false, false),
+            on_strip_failed: None,
+        }
+    }
+}
+
+fn page_key(view: &webkit::WebView) -> usize {
+    view.as_ptr() as usize
+}
+
+fn with_page<R>(key: usize, f: impl FnOnce(&mut PageState) -> R) -> R {
+    PAGES.with_borrow_mut(|pages| f(pages.entry(key).or_default()))
+}
+
+thread_local! {
+    static PAGES: RefCell<std::collections::HashMap<usize, PageState>> = RefCell::new(std::collections::HashMap::new());
     /// A link dialog is open; another click on a link does nothing.
     static LINK_DIALOG: Cell<bool> = const { Cell::new(false) };
     /// The last print's settings, so the next print starts with the same
@@ -64,13 +92,14 @@ pub fn register_cid_scheme() {
     ctx.register_uri_scheme(remote::SCHEME, |req| {
         let url = req.uri().and_then(|u| remote::remote_url(&u));
         let req = req.clone();
-        let Some(url) = url.filter(|_| REMOTE_ALLOWED.get()) else {
+        let Some(key) = req.web_view().map(|v| page_key(&v)) else { return };
+        let Some(url) = url.filter(|_| with_page(key, |p| p.remote_allowed)) else {
             let mut e = glib::Error::new(gio::IOErrorEnum::PermissionDenied, "Remote content is blocked");
             req.finish_error(&mut e);
             return;
         };
-        let stripped = STRIP.with_borrow(|(level, address)| remote::strip(&url, *level, address.as_deref()));
-        let page = PAGE.get();
+        let stripped = with_page(key, |p| remote::strip(&url, p.strip.0, p.strip.1.as_deref()));
+        let page = with_page(key, |p| p.page);
         glib::spawn_future_local(async move {
             match remote::fetch(&stripped.url).await {
                 Ok((bytes, mime)) => {
@@ -84,10 +113,17 @@ pub fn register_cid_scheme() {
                     req.finish(&stream, len, Some(&mime));
                 }
                 Err(mut e) => {
-                    if page == PAGE.get() && (stripped.tracking || stripped.address) {
-                        let (t, a) = STRIP_FAILED.get();
-                        STRIP_FAILED.set((t || stripped.tracking, a || stripped.address));
-                        ON_STRIP_FAILED.with_borrow(|f| f.as_ref().map(|f| f()));
+                    if stripped.tracking || stripped.address {
+                        let notify = with_page(key, |p| {
+                            (p.page == page).then(|| {
+                                let (t, a) = p.strip_failed;
+                                p.strip_failed = (t || stripped.tracking, a || stripped.address);
+                                p.on_strip_failed.clone()
+                            })
+                        });
+                        if let Some(Some(f)) = notify {
+                            f();
+                        }
                     }
                     req.finish_error(&mut e);
                 }
@@ -96,10 +132,13 @@ pub fn register_cid_scheme() {
     });
     ctx.register_uri_scheme("cid", |req| {
         let cid = req.path().map(|p| p.to_string()).unwrap_or_default();
-        let found = crate::rich_editor::image(&cid)
-            .or_else(|| SHOWN_BODY
-            .with_borrow(|b| b.as_ref().and_then(|b| render::inline_part_in(b, &cid)))
-            .or_else(|| SHOWN.with_borrow(|m| m.as_ref().and_then(|m| render::inline_part(m, &cid)))));
+        let key = req.web_view().map(|v| page_key(&v));
+        let found = crate::rich_editor::image(&cid).or_else(|| {
+            let (body, shown) = with_page(key?, |p| (p.body.clone(), p.shown.clone()));
+            body.as_ref()
+                .and_then(|b| render::inline_part_in(b, &cid))
+                .or_else(|| shown.as_ref().and_then(|m| render::inline_part(m, &cid)))
+        });
         match found {
             Some((bytes, mime)) => {
                 let len = bytes.len() as i64;
@@ -134,7 +173,8 @@ const CSP_ALLOWED: &str = "default-src 'none'; img-src cid: data: x-salutations-
      style-src x-salutations-remote: 'unsafe-inline'; font-src x-salutations-remote: data:";
 
 struct Shown {
-    folder: camel::Folder,
+    /// None for a message opened from a file.
+    folder: Option<camel::Folder>,
     uid: String,
     rendered: Rendered,
     allow_once: bool,
@@ -146,6 +186,13 @@ struct Shown {
     body: Option<camel::MimePart>,
     attachments: Vec<salutations_core::compose::Attachment>,
     reveal_unsigned: bool,
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        let key = page_key(&self.web);
+        PAGES.with_borrow_mut(|pages| pages.remove(&key));
+    }
 }
 
 /// Carries a message to the decrypting thread and back; only one thread
@@ -176,6 +223,8 @@ pub struct Viewer {
     responses: gtk::Box,
     /// The message's labels as chips, under the subject.
     label_pills: crate::pill_flow::PillFlow,
+    /// The message's folder, when the list shows another one.
+    location: (gtk::Box, gtk::Image, gtk::Label),
     /// A chip's × (Some, the label's full name) or the "+" chip (None).
     tiles: crate::tile_grid::TileGrid,
     show_all: gtk::Button,
@@ -201,7 +250,10 @@ pub struct Viewer {
     /// rather than starting a duplicate fetch.
     loading: RefCell<Option<(camel::Folder, String)>>,
     /// The message whose body the web view last loaded.
-    painted: RefCell<Option<(camel::Folder, String)>>,
+    painted: RefCell<Option<(Option<camel::Folder>, String)>>,
+    /// Shows a message from a file, whose authentication headers anyone
+    /// could have written.
+    untrusted: Cell<bool>,
     /// Bumped on every load, so a reveal pending for an earlier load, even
     /// of the same message, cannot show the body before the latest one
     /// has painted.
@@ -456,6 +508,12 @@ impl Viewer {
         label_pills.set_pill_tooltip(Some("Remove label"));
         label_pills.set_visible(false);
         header.append(&label_pills);
+        let location_icon = gtk::Image::new();
+        let location_text = gtk::Label::builder().xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        let location_box = gtk::Box::builder().spacing(6).visible(false).css_classes(["dimmed", "caption"]).build();
+        location_box.append(&location_icon);
+        location_box.append(&location_text);
+        header.append(&location_box);
         header.append(&people);
         let responses = gtk::Box::new(gtk::Orientation::Vertical, 2);
         responses.set_visible(false);
@@ -667,6 +725,7 @@ impl Viewer {
             attachments_box,
             responses,
             label_pills,
+            location: (location_box, location_icon, location_text),
             tiles,
             show_all,
             save_all,
@@ -684,6 +743,7 @@ impl Viewer {
             generation: Cell::new(0),
             loading: RefCell::new(None),
             painted: RefCell::new(None),
+            untrusted: Cell::new(false),
             hidden: Rc::new(Cell::new(0)),
             on_shown: RefCell::new(None),
             links: RefCell::new(Vec::new()),
@@ -845,6 +905,16 @@ impl Viewer {
         self.label_pills.set_visible(!pills.is_empty());
     }
 
+    /// Shows the message's folder as (path, icon), or hides it.
+    pub fn set_location(&self, location: Option<(&str, &str)>) {
+        let (b, icon, text) = &self.location;
+        b.set_visible(location.is_some());
+        if let Some((path, name)) = location {
+            icon.set_icon_name(Some(name));
+            text.set_label(&format!("In {path}"));
+        }
+    }
+
     /// Called with a label the user removed from the message.
     pub fn connect_label(&self, f: impl Fn(String) + 'static) {
         self.label_pills.connect_toggled(move |full, on| {
@@ -862,7 +932,7 @@ impl Viewer {
     /// The shown message, for replying and forwarding.
     pub fn message(&self) -> Option<camel::MimeMessage> {
         self.shown.borrow().as_ref()?;
-        SHOWN.with_borrow(|m| m.clone())
+        self.page(|p| p.shown.clone())
     }
 
     /// The shown message has an HTML body.
@@ -871,7 +941,7 @@ impl Viewer {
     }
 
     pub fn current(&self) -> Option<(camel::Folder, String)> {
-        self.shown.borrow().as_ref().map(|s| (s.folder.clone(), s.uid.clone()))
+        self.shown.borrow().as_ref().and_then(|s| Some((s.folder.clone()?, s.uid.clone())))
     }
 
     /// The message being loaded, else the shown one: what message actions
@@ -885,12 +955,18 @@ impl Viewer {
     /// page that is being navigated away from; showing the message again
     /// reloads it and starts the read timer anew.
     pub fn forget(&self) {
-        REMOTE_ALLOWED.set(false);
         self.generation.set(self.generation.get() + 1);
         self.loading.borrow_mut().take();
         *self.shown.borrow_mut() = None;
-        SHOWN.with_borrow_mut(|m| *m = None);
-        SHOWN_BODY.with_borrow_mut(|m| *m = None);
+        self.page(|p| {
+            p.remote_allowed = false;
+            p.shown = None;
+            p.body = None;
+        });
+    }
+
+    fn page<R>(&self, f: impl FnOnce(&mut PageState) -> R) -> R {
+        with_page(page_key(&self.web), f)
     }
 
     /// Selection mode: the pane shows how many messages are checked
@@ -909,12 +985,7 @@ impl Viewer {
     }
 
     pub fn clear(&self) {
-        REMOTE_ALLOWED.set(false);
-        self.generation.set(self.generation.get() + 1);
-        self.loading.borrow_mut().take();
-        *self.shown.borrow_mut() = None;
-        SHOWN.with_borrow_mut(|m| *m = None);
-        SHOWN_BODY.with_borrow_mut(|m| *m = None);
+        self.forget();
         self.widget.set_visible_child_name("empty");
     }
 
@@ -947,53 +1018,7 @@ impl Viewer {
                 m.ok_or_else(|| glib::Error::new(gio::IOErrorEnum::NotFound, "The server returned no message"))
             });
             match result {
-                Ok(msg) => {
-                    // Decrypting runs gpg and can wait for a passphrase.
-                    let gpg = this.gpg.borrow().clone();
-                    let (body, protection) = match gpg {
-                        Some(ctx) => {
-                            let job = Handoff((ctx, msg.clone()));
-                            let out = gio::spawn_blocking(move || {
-                                let Handoff((ctx, msg)) = job;
-                                Handoff(crypto::unprotect_sync(&ctx, &msg))
-                            })
-                            .await
-                            .ok()
-                            .and_then(|h| h.0);
-                            match out {
-                                Some((b, p)) => (Some(b), Some(p)),
-                                None => (None, None),
-                            }
-                        }
-                        None => (None, None),
-                    };
-                    if this.generation.get() != generation {
-                        return;
-                    }
-                    let rendered = render::render_with(&msg, body.as_ref());
-                    let attachments =
-                        render::received_attachments(body.as_ref().unwrap_or(msg.upcast_ref()), &rendered.body_html);
-                    // Loading until shown: actions in between apply to it.
-                    this.loading.borrow_mut().take();
-                    SHOWN.with_borrow_mut(|m| *m = Some(msg));
-                    SHOWN_BODY.with_borrow_mut(|m| *m = body.clone());
-                    *this.shown.borrow_mut() = Some(Shown {
-                        folder: folder.clone(),
-                        uid: uid.clone(),
-                        rendered,
-                        allow_once: false,
-                        strip_once: None,
-                        protection,
-                        body,
-                        attachments,
-                        reveal_unsigned: false,
-                    });
-                    this.display();
-                    let cb = this.on_shown.borrow().clone();
-                    if let Some(cb) = cb {
-                        cb(&folder, &uid);
-                    }
-                }
+                Ok(msg) => this.present(Some(folder), uid, msg, generation).await,
                 Err(e) => {
                     this.loading.borrow_mut().take();
                     *this.shown.borrow_mut() = None;
@@ -1004,6 +1029,80 @@ impl Viewer {
                 }
             }
         });
+    }
+
+    /// Shows a message opened from a file; actions that need a folder have
+    /// nothing to act on.
+    pub fn show_file(self: &Rc<Self>, msg: camel::MimeMessage, name: String) {
+        let generation = self.generation.get() + 1;
+        self.generation.set(generation);
+        self.widget.set_visible_child_name("loading");
+        let this = self.clone();
+        glib::spawn_future_local(async move { this.present(None, name, msg, generation).await });
+    }
+
+    pub fn show_error(&self, text: &str) {
+        self.forget();
+        if let Some(page) = self.widget.child_by_name("failed").and_downcast::<adw::StatusPage>() {
+            page.set_description(Some(text));
+        }
+        self.widget.set_visible_child_name("failed");
+    }
+
+    pub fn set_untrusted(&self, untrusted: bool) {
+        self.untrusted.set(untrusted);
+    }
+
+    async fn present(self: &Rc<Self>, folder: Option<camel::Folder>, uid: String, msg: camel::MimeMessage, generation: u64) {
+        // Decrypting runs gpg and can wait for a passphrase.
+        let gpg = self.gpg.borrow().clone();
+        let (body, protection) = match gpg {
+            Some(ctx) => {
+                let job = Handoff((ctx, msg.clone()));
+                let out = gio::spawn_blocking(move || {
+                    let Handoff((ctx, msg)) = job;
+                    Handoff(crypto::unprotect_sync(&ctx, &msg))
+                })
+                .await
+                .ok()
+                .and_then(|h| h.0);
+                match out {
+                    Some((b, p)) => (Some(b), Some(p)),
+                    None => (None, None),
+                }
+            }
+            None => (None, None),
+        };
+        if self.generation.get() != generation {
+            return;
+        }
+        let mut rendered = render::render_with(&msg, body.as_ref());
+        if self.untrusted.get() && rendered.verification.as_ref().is_some_and(|v| !v.failed()) {
+            rendered.verification = None;
+        }
+        let attachments = render::received_attachments(body.as_ref().unwrap_or(msg.upcast_ref()), &rendered.body_html);
+        // Loading until shown: actions in between apply to it.
+        self.loading.borrow_mut().take();
+        self.page(|p| {
+            p.shown = Some(msg);
+            p.body = body.clone();
+        });
+        *self.shown.borrow_mut() = Some(Shown {
+            folder: folder.clone(),
+            uid: uid.clone(),
+            rendered,
+            allow_once: false,
+            strip_once: None,
+            protection,
+            body,
+            attachments,
+            reveal_unsigned: false,
+        });
+        self.display();
+        let cb = self.on_shown.borrow().clone();
+        if let (Some(cb), Some(folder)) = (cb, folder) {
+            cb(&folder, &uid);
+        }
     }
 
     fn display(&self) {
@@ -1041,7 +1140,10 @@ impl Viewer {
                 self.avatar.set_custom_image(None::<&gtk::gdk::Paintable>);
             }
         }
-        self.show_verification(r);
+        let imported = s.folder.as_ref().and_then(|f| f.message_info(&s.uid)).is_some_and(|i| {
+            camel::message_info_user_flag(&i, salutations_core::verify::IMPORTED_KEYWORD)
+        });
+        self.show_verification(r, imported);
         let from_text = sender
             .map(|a| match &a.name {
                 Some(n) => format!(
@@ -1077,10 +1179,11 @@ impl Viewer {
 
         let settings = Settings::get();
         let forged = r.verification.as_ref().is_some_and(|v| v.failed());
+        let distrust = forged || self.untrusted.get();
         let listed_domain = sender.and_then(Address::domain).is_some_and(|d| settings.remote_domains.contains(&d));
         let listed_sender = sender.is_some_and(|a| settings.remote_senders.contains(&a.email.to_ascii_lowercase()));
-        let by_domain = listed_domain && !forged;
-        let by_sender = listed_sender && !forged;
+        let by_domain = listed_domain && !distrust;
+        let by_sender = listed_sender && !distrust;
         let by_message = s.allow_once || r.message_id.as_deref().is_some_and(salutations_core::allowed::contains);
         let allowed = by_domain || by_sender || by_message;
         // Only the rule that allows the content can be removed: the
@@ -1113,7 +1216,7 @@ impl Viewer {
                 self.banner_text.set_text("This message contains remote content");
             }
             self.show_menu.set_label("Show");
-            self.show_menu.set_menu_model(Some(&remote_menu(sender.filter(|_| !forged))));
+            self.show_menu.set_menu_model(Some(&remote_menu(sender.filter(|_| !distrust))));
         }
 
         let style = page_style(&self.widget, r);
@@ -1122,11 +1225,14 @@ impl Viewer {
         let canvas = if r.follows_theme { window_color(&self.widget) } else { gtk::gdk::RGBA::WHITE };
         self.web.set_background_color(&canvas);
         let csp = if allowed { CSP_ALLOWED } else { CSP_BLOCKED };
-        REMOTE_ALLOWED.set(allowed);
-        let address = self.account_address.borrow().as_ref().and_then(|f| f(&s.folder));
-        STRIP.set((if allowed { self.strip_level() } else { remote::Strip::Nothing }, address));
-        PAGE.set(PAGE.get() + 1);
-        STRIP_FAILED.set((false, false));
+        let address = s.folder.as_ref().and_then(|folder| self.account_address.borrow().as_ref().and_then(|f| f(folder)));
+        let strip = if allowed { self.strip_level() } else { remote::Strip::Nothing };
+        self.page(|p| {
+            p.remote_allowed = allowed;
+            p.strip = (strip, address);
+            p.page += 1;
+            p.strip_failed = (false, false);
+        });
         self.loosen.set_visible(false);
         self.show_remote_extra();
         let body = match unsigned {
@@ -1394,7 +1500,7 @@ impl Viewer {
     /// offering tracking codes back, then the address.
     fn update_strip_banner(&self) {
         use remote::Strip;
-        let (tracking, address) = STRIP_FAILED.get();
+        let (tracking, address) = self.page(|p| p.strip_failed);
         let level = self.strip_level();
         let offer = match level {
             Strip::All if tracking => Some(("Removed tracking stopped some content from loading", "Allow tracking codes")),
@@ -1417,7 +1523,7 @@ impl Viewer {
     /// Takes the next step of loosening and loads the message again.
     fn loosen_strip(&self) {
         use remote::Strip;
-        let (tracking, _) = STRIP_FAILED.get();
+        let (tracking, _) = self.page(|p| p.strip_failed);
         let next = match self.strip_level() {
             Strip::All if tracking => Strip::Address,
             _ => Strip::Nothing,
@@ -1480,7 +1586,7 @@ impl Viewer {
     /// Flags a DMARC failure with a banner and a warning in place of the
     /// avatar; a pass shows nothing, since a lookalike domain passes for
     /// itself. The details button lists what the provider checked.
-    fn show_verification(&self, r: &Rendered) {
+    fn show_verification(&self, r: &Rendered, imported: bool) {
         let v = r.verification.as_ref();
         let failed = v.is_some_and(|v| v.failed());
         let domain = v
@@ -1498,8 +1604,12 @@ impl Viewer {
             self.avatar_stack.set_visible_child_name("avatar");
         }
         self.verify_banner.set_visible(failed);
-        self.verify_button.set_visible(v.is_some());
-        let Some(v) = v else { return };
+        self.verify_button.set_visible(v.is_some() || imported);
+        if v.is_none() && !imported {
+            return;
+        }
+        let none = salutations_core::verify::Verification::default();
+        let v = v.unwrap_or(&none);
         let grid = gtk::Grid::builder()
             .column_spacing(12)
             .row_spacing(6)
@@ -1521,11 +1631,15 @@ impl Viewer {
                 },
             ),
         ];
+        let top = i32::from(imported);
+        if imported {
+            grid.attach(&gtk::Label::builder().label("Imported").xalign(0.0).css_classes(["heading"]).build(), 0, 0, 2, 1);
+        }
         for (i, (field, value)) in rows.into_iter().enumerate() {
             let f = gtk::Label::builder().label(field).xalign(0.0).css_classes(["dimmed"]).build();
             let v = gtk::Label::builder().label(value).xalign(0.0).build();
-            grid.attach(&f, 0, i as i32, 1, 1);
-            grid.attach(&v, 1, i as i32, 1, 1);
+            grid.attach(&f, 0, top + i as i32, 1, 1);
+            grid.attach(&v, 1, top + i as i32, 1, 1);
         }
         self.verify_button.set_popover(Some(&gtk::Popover::builder().child(&grid).build()));
     }
@@ -1709,27 +1823,25 @@ impl Viewer {
         self.shown.borrow().as_ref()?.attachments.get(index as usize).cloned()
     }
 
-    /// Writes the attachment to a private temporary folder and hands it to
-    /// the default app (through the portal in the sandbox).
     fn open_attachment(&self, index: u32) {
         let Some(a) = self.attachment(index) else { return };
-        let dir = attachments_dir().join(glib::uuid_string_random().as_str());
-        let path = dir.join(safe_name(&a.name));
-        let written = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &a.data[..]));
-        let parent = self.widget.root().and_downcast::<gtk::Window>();
-        if let Err(e) = written {
-            self.attachment_error(&format!("Cannot open {}: {e}", a.name));
+        let images = self.images();
+        if let Some(pos) = images.iter().position(|(i, _)| *i == index as usize) {
+            let shown = self.shown.borrow();
+            let Some(s) = shown.as_ref() else { return };
+            let source = crate::gallery::Source::new(s.folder.as_ref(), &s.uid);
+            drop(shown);
+            crate::gallery::show(&self.widget, source, images.into_iter().map(|(_, a)| a).collect(), pos);
             return;
         }
-        let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&path)));
-        let weak = self.widget.downgrade();
-        launcher.launch(parent.as_ref(), None::<&gio::Cancellable>, move |result| {
-            if let (Err(e), Some(w)) = (result, weak.upgrade())
-                && !e.matches(gtk::DialogError::Dismissed)
-            {
-                error_dialog(&w, &format!("Cannot open {}: {}", a.name, e.message()));
-            }
-        });
+        open_in_app(&self.widget, a);
+    }
+
+    /// The shown message's image attachments, with their indexes.
+    fn images(&self) -> Vec<(usize, salutations_core::compose::Attachment)> {
+        let shown = self.shown.borrow();
+        let Some(s) = shown.as_ref() else { return Vec::new() };
+        s.attachments.iter().cloned().enumerate().filter(|(_, a)| crate::gallery::is_image(a)).collect()
     }
 
     /// Opens the print dialog for the shown message; its Print to File
@@ -1797,23 +1909,7 @@ impl Viewer {
 
     fn save_attachment(&self, index: u32) {
         let Some(a) = self.attachment(index) else { return };
-        let dialog = gtk::FileDialog::builder().title("Save attachment").initial_name(safe_name(&a.name)).modal(true).build();
-        let parent = self.widget.root().and_downcast::<gtk::Window>();
-        let weak = self.widget.downgrade();
-        dialog.save(parent.as_ref(), None::<&gio::Cancellable>, move |result| {
-            let Ok(file) = result else { return };
-            let weak = weak.clone();
-            glib::spawn_future_local(async move {
-                let bytes = a.data.clone();
-                if let Err(e) = file
-                    .replace_contents_future(bytes, None, false, gio::FileCreateFlags::REPLACE_DESTINATION)
-                    .await
-                    && let Some(w) = weak.upgrade()
-                {
-                    error_dialog(&w, &format!("Cannot save {}: {}", a.name, e.1.message()));
-                }
-            });
-        });
+        save_one(&self.widget, a, "Save attachment");
     }
 
     fn save_all(&self) {
@@ -1821,33 +1917,7 @@ impl Viewer {
             Some(s) => s.attachments.clone(),
             None => return,
         };
-        let dialog = gtk::FileDialog::builder().title("Save attachments to").modal(true).build();
-        let parent = self.widget.root().and_downcast::<gtk::Window>();
-        let weak = self.widget.downgrade();
-        dialog.select_folder(parent.as_ref(), None::<&gio::Cancellable>, move |result| {
-            let Ok(folder) = result else { return };
-            let weak = weak.clone();
-            glib::spawn_future_local(async move {
-                let mut used = std::collections::HashSet::new();
-                for a in list {
-                    // Existing files are kept: a taken name gets a number.
-                    let name = free_name(&folder, &safe_name(&a.name), &mut used);
-                    let file = folder.child(&name);
-                    if let Err(e) = file
-                        .replace_contents_future(a.data.clone(), None, false, gio::FileCreateFlags::NONE)
-                        .await
-                        && let Some(w) = weak.upgrade()
-                    {
-                        error_dialog(&w, &format!("Cannot save {}: {}", a.name, e.1.message()));
-                        return;
-                    }
-                }
-            });
-        });
-    }
-
-    fn attachment_error(&self, text: &str) {
-        error_dialog(&self.widget, text);
+        save_many(&self.widget, list, "Save attachments to");
     }
 
     fn install_actions(self: &Rc<Self>) {
@@ -1858,11 +1928,12 @@ impl Viewer {
             }
         });
         let weak = Rc::downgrade(self);
-        ON_STRIP_FAILED.set(Some(Box::new(move || {
+        let notify: Rc<dyn Fn()> = Rc::new(move || {
             if let Some(this) = weak.upgrade() {
                 this.update_strip_banner();
             }
-        })));
+        });
+        self.page(|p| p.on_strip_failed = Some(notify));
         let group = self.actions.clone();
         let weak = Rc::downgrade(self);
         let once = gio::SimpleAction::new("remote-once", None);
@@ -2206,7 +2277,73 @@ fn free_name(folder: &gio::File, name: &str, used: &mut std::collections::HashSe
     candidate
 }
 
-fn error_dialog(widget: &impl IsA<gtk::Widget>, text: &str) {
+/// Writes the attachment to a private temporary folder and hands it to
+/// the default app through the portal.
+pub(crate) fn open_in_app(widget: &impl IsA<gtk::Widget>, a: salutations_core::compose::Attachment) {
+    let dir = attachments_dir().join(glib::uuid_string_random().as_str());
+    let path = dir.join(safe_name(&a.name));
+    let written = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &a.data[..]));
+    let parent = widget.root().and_downcast::<gtk::Window>();
+    if let Err(e) = written {
+        error_dialog(widget, &format!("Cannot open {}: {e}", a.name));
+        return;
+    }
+    let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(&path)));
+    let weak = widget.as_ref().downgrade();
+    launcher.launch(parent.as_ref(), None::<&gio::Cancellable>, move |result| {
+        if let (Err(e), Some(w)) = (result, weak.upgrade())
+            && !e.matches(gtk::DialogError::Dismissed)
+        {
+            error_dialog(&w, &format!("Cannot open {}: {}", a.name, e.message()));
+        }
+    });
+}
+
+pub(crate) fn save_one(widget: &impl IsA<gtk::Widget>, a: salutations_core::compose::Attachment, title: &str) {
+    let dialog = gtk::FileDialog::builder().title(title).initial_name(safe_name(&a.name)).modal(true).build();
+    let parent = widget.root().and_downcast::<gtk::Window>();
+    let weak = widget.as_ref().downgrade();
+    dialog.save(parent.as_ref(), None::<&gio::Cancellable>, move |result| {
+        let Ok(file) = result else { return };
+        let weak = weak.clone();
+        glib::spawn_future_local(async move {
+            let bytes = a.data.clone();
+            if let Err(e) = file
+                .replace_contents_future(bytes, None, false, gio::FileCreateFlags::REPLACE_DESTINATION)
+                .await
+                && let Some(w) = weak.upgrade()
+            {
+                error_dialog(&w, &format!("Cannot save {}: {}", a.name, e.1.message()));
+            }
+        });
+    });
+}
+
+pub(crate) fn save_many(widget: &impl IsA<gtk::Widget>, list: Vec<salutations_core::compose::Attachment>, title: &str) {
+    let dialog = gtk::FileDialog::builder().title(title).modal(true).build();
+    let parent = widget.root().and_downcast::<gtk::Window>();
+    let weak = widget.as_ref().downgrade();
+    dialog.select_folder(parent.as_ref(), None::<&gio::Cancellable>, move |result| {
+        let Ok(folder) = result else { return };
+        let weak = weak.clone();
+        glib::spawn_future_local(async move {
+            let mut used = std::collections::HashSet::new();
+            for a in list {
+                // Existing files are kept: a taken name gets a number.
+                let name = free_name(&folder, &safe_name(&a.name), &mut used);
+                let file = folder.child(&name);
+                if let Err(e) = file.replace_contents_future(a.data.clone(), None, false, gio::FileCreateFlags::NONE).await
+                    && let Some(w) = weak.upgrade()
+                {
+                    error_dialog(&w, &format!("Cannot save {}: {}", a.name, e.1.message()));
+                    return;
+                }
+            }
+        });
+    });
+}
+
+pub(crate) fn error_dialog(widget: &impl IsA<gtk::Widget>, text: &str) {
     let dialog = adw::AlertDialog::new(None, Some(text));
     dialog.add_response("ok", "_OK");
     dialog.present(Some(widget));

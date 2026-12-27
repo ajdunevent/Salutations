@@ -21,6 +21,15 @@ const SAVE_IDLE: Duration = Duration::from_secs(30);
 const SAVE_MAX: Duration = Duration::from_secs(120);
 
 /// The open composer's message and where it came from.
+pub(super) struct ReplySource {
+    account: Rc<AccountCtl>,
+    /// None for a message from a file, which has no flags to set.
+    original: Option<(camel::Folder, String)>,
+    msg: camel::MimeMessage,
+    quoted: Option<camel::MimePart>,
+    encrypted: bool,
+}
+
 pub(super) struct Compose {
     account: Rc<AccountCtl>,
     /// The saved copy in Drafts, replaced by each save.
@@ -190,17 +199,35 @@ impl Window {
     }
 
     /// The shown message with its account, folder, and UID.
-    fn shown_original(&self) -> Option<(Rc<AccountCtl>, camel::Folder, String, camel::MimeMessage)> {
-        let (folder, uid) = self.viewer.current()?;
-        let msg = self.viewer.message()?;
-        let account = self.account_of(&folder)?;
-        Some((account, folder, uid, msg))
+    /// What a viewer shows, to reply to or forward. A message from a file
+    /// goes out from the account it was sent to, else the default one.
+    pub(super) fn reply_source(&self, viewer: &crate::viewer::Viewer) -> Option<ReplySource> {
+        let msg = viewer.message()?;
+        let quoted = viewer.quoted_body();
+        let (account, original) = match viewer.current() {
+            Some((folder, uid)) => (self.account_of(&folder)?, Some((folder, uid))),
+            None => {
+                let orig = Original::from_parts(&msg, quoted.as_ref());
+                let recipients: Vec<&salutations_core::Address> = orig.to.iter().chain(&orig.cc).collect();
+                let addressed = self.accounts.borrow().iter().find(|c| {
+                    c.account.own_addresses().iter().any(|own| recipients.iter().any(|r| r.email.eq_ignore_ascii_case(own)))
+                }).cloned();
+                (addressed.or_else(|| self.default_account())?, None)
+            }
+        };
+        let encrypted = viewer.protection().is_some_and(|p| p.encrypted);
+        Some(ReplySource { account, original, msg, quoted, encrypted })
     }
 
     fn compose_reply(self: &Rc<Self>, all: bool, format: Option<Format>) {
-        let Some((account, folder, uid, msg)) = self.shown_original() else { return };
-        let orig = Original::from_parts(&msg, self.viewer.quoted_body().as_ref());
-        let encrypted = self.viewer.protection().is_some_and(|p| p.encrypted);
+        if let Some(src) = self.reply_source(&self.viewer) {
+            self.reply_with(src, all, format);
+        }
+    }
+
+    pub(super) fn reply_with(self: &Rc<Self>, src: ReplySource, all: bool, format: Option<Format>) {
+        let ReplySource { account, original, msg, quoted, encrypted } = src;
+        let orig = Original::from_parts(&msg, quoted.as_ref());
         let (to, cc) = compose::reply_recipients(&orig, all, &account.account.own_addresses());
         let (in_reply_to, references) = compose::threading(&orig);
         let from = self.reply_from(&account, &orig);
@@ -220,7 +247,7 @@ impl Window {
             encrypt: signs && ((encrypted && c.encrypt_replies) || c.encrypt_new),
             ..Default::default()
         };
-        self.start_compose(account, Kind::Reply, out, Some((folder, uid)), None, true);
+        self.start_compose(account, Kind::Reply, out, original, None, true);
     }
 
     /// Replies go out from the identity the original was sent to, else the
@@ -234,8 +261,13 @@ impl Window {
     }
 
     fn compose_forward(self: &Rc<Self>, attach: bool) {
-        let Some((account, folder, uid, msg)) = self.shown_original() else { return };
-        let body = self.viewer.quoted_body();
+        if let Some(src) = self.reply_source(&self.viewer) {
+            self.forward_with(src, attach);
+        }
+    }
+
+    pub(super) fn forward_with(self: &Rc<Self>, src: ReplySource, attach: bool) {
+        let ReplySource { account, original, msg, quoted: body, .. } = src;
         let orig = Original::from_parts(&msg, body.as_ref());
         let from = self.reply_from(&account, &orig);
         let identity = Self::identity(&account, &from.email);
@@ -257,7 +289,7 @@ impl Window {
                 None => salutations_core::render::attachments(&msg),
             };
         }
-        self.start_compose(account, Kind::Forward, out, Some((folder, uid)), None, true);
+        self.start_compose(account, Kind::Forward, out, original, None, true);
     }
 
     /// Opens a message from Drafts in the composer.
@@ -669,6 +701,11 @@ impl Window {
         let saving = Rc::new(Cell::new(false));
         self.window.connect_close_request(move |win| {
             let Some(this) = weak.upgrade() else { return glib::Propagation::Proceed };
+            // Readers still open keep the process; the window waits hidden.
+            if super::reader::any_open() {
+                win.set_visible(false);
+                return glib::Propagation::Stop;
+            }
             let draft = this.composer.is_dirty() && this.compose.borrow().is_some();
             if !draft && this.queue.borrow().is_empty() {
                 return glib::Propagation::Proceed;

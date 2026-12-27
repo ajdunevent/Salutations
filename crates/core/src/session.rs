@@ -359,6 +359,10 @@ fn special_path() -> std::path::PathBuf {
     crate::data_dir().join("special-folders.ini")
 }
 
+fn roles_path() -> std::path::PathBuf {
+    glib::user_config_dir().join("salutations").join("folder-roles.ini")
+}
+
 impl SpecialFolders {
     /// In [`Role`]'s order.
     const KEYS: [&'static str; 5] = ["sent", "drafts", "archive", "junk", "trash"];
@@ -454,29 +458,48 @@ impl SpecialFolders {
     }
 
     /// The folders saved for `account_uid` by an earlier session, so the
-    /// tree can be ordered and given icons before the server answers.
+    /// tree can be ordered and given icons before the server answers. Roles
+    /// the user chose are in the config folder, the rest in the data folder.
     pub fn load(account_uid: &str) -> Option<SpecialFolders> {
         let kf = glib::KeyFile::new();
-        kf.load_from_file(special_path(), glib::KeyFileFlags::NONE).ok()?;
-        if !kf.has_group(account_uid) {
+        let saved = kf.load_from_file(special_path(), glib::KeyFileFlags::NONE).is_ok() && kf.has_group(account_uid);
+        let roles = glib::KeyFile::new();
+        let _ = roles.load_from_file(roles_path(), glib::KeyFileFlags::NONE);
+        if !saved && !roles.has_group(account_uid) {
             return None;
         }
         let mut s = SpecialFolders::default();
-        for (key, field) in Self::KEYS.iter().zip(s.fields()) {
-            *field = kf.string(account_uid, key).ok().map(|v| v.to_string()).filter(|v| !v.is_empty());
+        if saved {
+            for (key, field) in Self::KEYS.iter().zip(s.fields()) {
+                *field = kf.string(account_uid, key).ok().map(|v| v.to_string()).filter(|v| !v.is_empty());
+            }
+            for role in Role::ALL {
+                let key = format!("detected-{}", Self::KEYS[role as usize]);
+                s.detected[role as usize] = kf.string(account_uid, &key).ok().map(|v| v.to_string()).filter(|v| !v.is_empty());
+            }
         }
-        s.chosen = kf.integer(account_uid, "chosen").map(|v| v as u32).unwrap_or(0);
-        for role in Role::ALL {
-            let key = format!("detected-{}", Self::KEYS[role as usize]);
-            s.detected[role as usize] = kf.string(account_uid, &key).ok().map(|v| v.to_string()).filter(|v| !v.is_empty());
-        }
-        if kf.boolean(account_uid, "archive-chosen").unwrap_or(false) {
-            s.chosen |= Role::Archive.bit();
+        if roles.has_group(account_uid) {
+            for role in Role::ALL {
+                if let Ok(v) = roles.string(account_uid, Self::KEYS[role as usize]) {
+                    s.chosen |= role.bit();
+                    s.set(role, Some(v.to_string()).filter(|v| !v.is_empty()));
+                }
+            }
+        } else {
+            // Up to 0.9, choices were kept with the detected folders.
+            s.chosen = kf.integer(account_uid, "chosen").map(|v| v as u32).unwrap_or(0);
+            if kf.boolean(account_uid, "archive-chosen").unwrap_or(false) {
+                s.chosen |= Role::Archive.bit();
+            }
+            if s.chosen != 0 {
+                let _ = s.save_roles(account_uid);
+            }
         }
         Some(s)
     }
 
     pub fn save(&self, account_uid: &str) -> Result<(), glib::Error> {
+        self.save_roles(account_uid)?;
         let kf = glib::KeyFile::new();
         let path = special_path();
         let _ = kf.load_from_file(&path, glib::KeyFileFlags::KEEP_COMMENTS);
@@ -484,12 +507,31 @@ impl SpecialFolders {
         for (key, field) in Self::KEYS.iter().zip(s.fields()) {
             kf.set_string(account_uid, key, field.as_deref().unwrap_or(""));
         }
-        kf.set_integer(account_uid, "chosen", self.chosen as i32);
         for role in Role::ALL {
             let key = format!("detected-{}", Self::KEYS[role as usize]);
             kf.set_string(account_uid, &key, self.detected[role as usize].as_deref().unwrap_or(""));
         }
+        let _ = kf.remove_key(account_uid, "chosen");
         let _ = kf.remove_key(account_uid, "archive-chosen");
+        crate::stored::stamp(&kf);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        kf.save_to_file(&path)
+    }
+
+    /// The roles the user chose, an empty value for one chosen as None.
+    fn save_roles(&self, account_uid: &str) -> Result<(), glib::Error> {
+        let kf = glib::KeyFile::new();
+        let path = roles_path();
+        let _ = kf.load_from_file(&path, glib::KeyFileFlags::KEEP_COMMENTS);
+        let _ = kf.remove_group(account_uid);
+        for role in Role::ALL {
+            if self.chosen & role.bit() != 0 {
+                kf.set_string(account_uid, Self::KEYS[role as usize], self.get(role).unwrap_or(""));
+            }
+        }
+        crate::stored::stamp(&kf);
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }

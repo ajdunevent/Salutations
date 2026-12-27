@@ -28,7 +28,7 @@ fn with<R>(f: impl FnOnce(&mut Vec<Entry>) -> R) -> R {
     let entries = guard.get_or_insert_with(|| {
         std::fs::read_to_string(path())
             .map(|s| {
-                s.lines()
+                crate::stored::lines(&s)
                     .filter_map(|l| {
                         let mut parts = l.splitn(3, '\t');
                         let id = u64::from_str_radix(parts.next()?, 16).ok()?;
@@ -46,7 +46,9 @@ fn save(entries: &[Entry]) {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let text: String = entries.iter().map(|e| format!("{:x}\t{}\t{}\n", e.id, e.account, e.folder)).collect();
+    let text: String = std::iter::once(crate::stored::HEADER.to_string())
+        .chain(entries.iter().map(|e| format!("{:x}\t{}\t{}\n", e.id, e.account, e.folder)))
+        .collect();
     if let Err(e) = std::fs::write(&p, text) {
         glib::g_warning!("salutations", "Cannot save {}: {}", p.display(), e);
     }

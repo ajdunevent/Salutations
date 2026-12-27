@@ -19,6 +19,8 @@ pub use folder_thread::{ThreadNode, thread_folder};
 
 mod compat;
 
+pub mod store_db;
+
 mod folder_info;
 pub use folder_info::FolderNode;
 

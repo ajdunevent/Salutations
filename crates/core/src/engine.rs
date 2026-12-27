@@ -964,7 +964,7 @@ pub fn metered() -> bool {
     gio::NetworkMonitor::default().is_network_metered()
 }
 
-fn power_saver() -> bool {
+pub fn power_saver() -> bool {
     gio::PowerProfileMonitor::get_default().is_power_saver_enabled()
 }
 

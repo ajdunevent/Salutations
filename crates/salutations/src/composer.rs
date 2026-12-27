@@ -134,7 +134,9 @@ pub struct Composer {
     to: Rc<RecipientField>,
     cc: Rc<RecipientField>,
     bcc: Rc<RecipientField>,
-    cc_rows: gtk::Revealer,
+    /// The Cc and Bcc rows; one with recipients shows even when folded.
+    cc_rows: [gtk::Revealer; 2],
+    cc_open: Cell<bool>,
     cc_button: gtk::Button,
     subject: gtk::Entry,
     buffer: sourceview5::Buffer,
@@ -216,20 +218,55 @@ pub struct Composer {
     spelling: RefCell<libspelling::TextBufferAdapter>,
 }
 
-/// `labels` keeps the field labels as wide as the widest, so the fields
-/// line up without a fixed width.
-fn field_row(label: &str, entry: &impl IsA<gtk::Widget>, labels: &gtk::SizeGroup) -> gtk::Box {
+/// A field row with its label in small type above the value.
+fn field_row(label: &str, value: &impl IsA<gtk::Widget>) -> (gtk::Box, gtk::Label) {
     let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
     row.add_css_class("compose-field");
+    let column = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    column.set_hexpand(true);
+    column.set_valign(gtk::Align::Center);
     let l = gtk::Label::new(Some(label));
-    l.add_css_class("dimmed");
+    l.add_css_class("field-label");
     l.set_xalign(0.0);
-    // Level with the first line when pills wrap onto more.
-    l.set_valign(gtk::Align::Start);
-    labels.add_widget(&l);
-    row.append(&l);
-    row.append(entry);
-    row
+    column.append(&l);
+    column.append(value);
+    row.append(&column);
+    (row, l)
+}
+
+/// While the row has no focus and `filled` is false, the label is the
+/// entry's placeholder instead. Returns the update, for changes the entry
+/// does not report.
+fn float_label(row: &gtk::Box, label: &gtk::Label, entry: &gtk::Entry, filled: Rc<dyn Fn() -> bool>) -> Rc<dyn Fn()> {
+    let focus = gtk::EventControllerFocus::new();
+    row.add_controller(focus.clone());
+    let text = label.text().to_string();
+    let (l, e, f) = (label.clone(), entry.clone(), focus.clone());
+    let update: Rc<dyn Fn()> = Rc::new(move || {
+        let up = f.contains_focus() || filled();
+        l.set_visible(up);
+        e.set_placeholder_text((!up).then_some(text.as_str()));
+    });
+    // A recipient is committed as the entry loses focus, after this runs.
+    let later = {
+        let u = update.clone();
+        Rc::new(move || {
+            let u = u.clone();
+            glib::idle_add_local_once(move || u());
+        })
+    };
+    let l = later.clone();
+    focus.connect_contains_focus_notify(move |_| l());
+    entry.connect_changed(move |_| later());
+    update();
+    update
+}
+
+fn recipient_label(row: &gtk::Box, label: &gtk::Label, field: &Rc<RecipientField>) {
+    let weak = Rc::downgrade(field);
+    let filled = Rc::new(move || weak.upgrade().is_some_and(|f| !f.is_empty()));
+    let update = float_label(row, label, &field.entry, filled);
+    field.connect_rebuilt(move || update());
 }
 
 fn entry() -> gtk::Entry {
@@ -250,7 +287,6 @@ impl Composer {
         send_button.add_css_class("suggested-action");
         send_button.set_tooltip_text(Some("Send (Ctrl+Enter)"));
 
-        let labels = gtk::SizeGroup::new(gtk::SizeGroupMode::Horizontal);
         let from = gtk::DropDown::from_strings(&[]);
         from.set_hexpand(true);
         // The button's label ellipsizes so a long address does not set
@@ -286,23 +322,30 @@ impl Composer {
         from.set_factory(Some(&factory(true)));
         from.set_list_factory(Some(&factory(false)));
         from.add_css_class("flat");
-        let from_row = field_row("From", &from, &labels);
+        let (from_row, _) = field_row("From", &from);
         from_row.set_visible(false);
         let to = RecipientField::new();
-        let to_row = field_row("To", &to.widget, &labels);
-        let cc_button = gtk::Button::with_label("Cc, Bcc");
+        let (to_row, to_label) = field_row("To", &to.widget);
+        recipient_label(&to_row, &to_label, &to);
+        let cc_button = gtk::Button::from_icon_name("pan-down-symbolic");
+        cc_button.add_css_class("flat");
+        cc_button.set_tooltip_text(Some("Show Cc and Bcc"));
         cc_button.set_valign(gtk::Align::Center);
         to_row.append(&cc_button);
         let cc = RecipientField::new();
         let bcc = RecipientField::new();
-        let cc_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        cc_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        cc_box.append(&field_row("Cc", &cc.widget, &labels));
-        cc_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
-        cc_box.append(&field_row("Bcc", &bcc.widget, &labels));
-        let cc_rows = gtk::Revealer::builder().child(&cc_box).reveal_child(false).build();
+        let cc_rows = [("Cc", &cc), ("Bcc", &bcc)].map(|(name, field)| {
+            let (row, label) = field_row(name, &field.widget);
+            recipient_label(&row, &label, field);
+            let b = gtk::Box::new(gtk::Orientation::Vertical, 0);
+            b.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+            b.append(&row);
+            gtk::Revealer::builder().child(&b).reveal_child(false).build()
+        });
         let subject = entry();
-        let subject_row = field_row("Subject", &subject, &labels);
+        let (subject_row, subject_label) = field_row("Subject", &subject);
+        let s = subject.clone();
+        float_label(&subject_row, &subject_label, &subject, Rc::new(move || !s.text().is_empty()));
 
         let buffer = sourceview5::Buffer::new(None);
         buffer.set_highlight_syntax(true);
@@ -409,7 +452,9 @@ impl Composer {
         column.append(&from_row);
         column.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         column.append(&to_row);
-        column.append(&cc_rows);
+        for r in &cc_rows {
+            column.append(r);
+        }
         column.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         column.append(&subject_row);
         column.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -465,6 +510,7 @@ impl Composer {
             cc,
             bcc,
             cc_rows,
+            cc_open: Cell::new(false),
             cc_button,
             subject,
             buffer,
@@ -597,13 +643,24 @@ impl Composer {
             });
         }
         let weak = Rc::downgrade(self);
-        self.cc_button.connect_clicked(move |b| {
+        self.cc_button.connect_clicked(move |_| {
             if let Some(this) = weak.upgrade() {
-                this.cc_rows.set_reveal_child(true);
-                b.set_visible(false);
-                this.cc.grab_focus();
+                let open = !this.cc_open.get();
+                this.show_cc(open);
+                if open {
+                    let first = if this.cc.is_empty() { &this.cc } else { &this.bcc };
+                    first.grab_focus();
+                }
             }
         });
+        for field in [&self.cc, &self.bcc] {
+            let weak = Rc::downgrade(self);
+            field.connect_rebuilt(move || {
+                if let Some(this) = weak.upgrade() {
+                    this.update_cc_button();
+                }
+            });
+        }
         let weak = Rc::downgrade(self);
         self.subject.connect_changed(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -1012,6 +1069,9 @@ impl Composer {
         self.view.set_visible(!rich);
         self.scroller.set_vexpand(!rich);
         self.scroller.set_propagate_natural_height(rich);
+        // Allowed to scroll sideways, the fields report their height at
+        // their natural width, and on a phone the toolbar was cut off.
+        self.scroller.set_hscrollbar_policy(if rich { gtk::PolicyType::Never } else { gtk::PolicyType::Automatic });
         self.insert_button.set_visible(format != Format::Plain);
         let menu = gio::Menu::new();
         menu.append(Some("_Link…"), Some("composer.insert-link"));
@@ -1048,6 +1108,27 @@ impl Composer {
         });
         *self.rich.borrow_mut() = Some(editor.clone());
         editor
+    }
+
+    /// Opened, Cc and Bcc both show; folded, only one with recipients does.
+    fn show_cc(&self, open: bool) {
+        self.cc_open.set(open);
+        for (row, field) in self.cc_rows.iter().zip([&self.cc, &self.bcc]) {
+            row.set_reveal_child(open || !field.is_empty());
+        }
+        self.update_cc_button();
+    }
+
+    fn update_cc_button(&self) {
+        let open = self.cc_open.get();
+        let unused = self.cc.is_empty() || self.bcc.is_empty();
+        self.cc_button.set_icon_name(if open { "pan-up-symbolic" } else { "pan-down-symbolic" });
+        self.cc_button.set_sensitive(unused);
+        self.cc_button.set_tooltip_text(Some(match (open, unused) {
+            (_, false) => "Cc and Bcc have recipients",
+            (false, _) => "Show Cc and Bcc",
+            (true, _) => "Hide unused fields",
+        }));
     }
 
     /// Narrows the toolbar's buttons so all nine fit a 360 px phone.
@@ -1317,6 +1398,8 @@ impl Composer {
     ) {
         self.loading.set(true);
         self.title.set_title(match kind {
+            Kind::Draft if out.forwarded_id.is_some() => "Forward",
+            Kind::Draft if out.in_reply_to.is_some() => "Reply",
             Kind::New | Kind::Draft => "New message",
             Kind::Reply => "Reply",
             Kind::Forward => "Forward",
@@ -1344,9 +1427,7 @@ impl Composer {
         self.to.set_text(&out.to);
         self.cc.set_text(&out.cc);
         self.bcc.set_text(&out.bcc);
-        let show_cc = !out.cc.is_empty() || !out.bcc.is_empty();
-        self.cc_rows.set_reveal_child(show_cc);
-        self.cc_button.set_visible(!show_cc);
+        self.show_cc(false);
         self.subject.set_text(&out.subject);
         self.format.set_state(&out.format.key().to_variant());
         self.update_format();

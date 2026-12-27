@@ -27,6 +27,7 @@ pub fn load() -> Vec<Waiting> {
     }
     kf.groups()
         .iter()
+        .filter(|g| g.as_str() != crate::stored::GROUP)
         .filter_map(|g| {
             Some(Waiting {
                 message_id: g.to_string(),
@@ -45,6 +46,7 @@ pub fn save(list: &[Waiting]) {
         kf.set_string(&w.message_id, "uid", &w.uid);
         kf.set_string(&w.message_id, "error", &w.error);
     }
+    crate::stored::stamp(&kf);
     let p = path();
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);

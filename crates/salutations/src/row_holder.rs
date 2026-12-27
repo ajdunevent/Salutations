@@ -59,12 +59,13 @@ mod imp {
 
         fn size_allocate(&self, width: i32, height: i32, baseline: i32) {
             let obj = self.obj();
-            // ListView allocates only the rows on screen.
-            if self.pending.take() {
-                obj.set_size_request(-1, -1);
-                if let Some(fill) = self.on_fill.borrow().as_ref() {
-                    fill(&obj);
-                }
+            // ListView allocates only the rows on screen. Filling clears
+            // `pending`; while the item is between rows it stays, for the
+            // next row bound.
+            if self.pending.get()
+                && let Some(fill) = self.on_fill.borrow().as_ref()
+            {
+                fill(&obj);
             }
             let mut c = obj.first_child();
             while let Some(child) = c {
@@ -130,6 +131,9 @@ impl RowHolder {
         self.set_child(None::<&gtk::Widget>);
         self.set_size_request(-1, height);
         self.imp().pending.set(true);
+        // GTK skips size_allocate for a widget whose size did not change,
+        // and only that fills a placeholder.
+        self.queue_allocate();
     }
 
     /// Makes the row when a placeholder first comes on screen.

@@ -50,6 +50,9 @@ pub(crate) struct AccountExtra {
     pub unread: Cell<Option<i64>>,
     pub sending: Cell<bool>,
     pub sending_uid: RefCell<Option<String>>,
+    /// When the folders other than Sent and Drafts that shown threads look
+    /// in were last refreshed.
+    pub related_full: Cell<Option<std::time::Instant>>,
 }
 
 /// What the window says it shows, so mail arriving there does not notify.
@@ -223,6 +226,7 @@ impl Daemon {
                 if let Some(a) = self.engine.account(uid) {
                     self.retry_waiting(&a);
                     self.refresh_watched(&a);
+                    self.refresh_related_folders(&a);
                     self.label_pass(&a);
                 }
                 self.update_badge();
@@ -271,7 +275,7 @@ impl Daemon {
             }
             _ => {
                 // State events are sent whole at hello; only requests wait.
-                if matches!(name, "present" | "compose" | "import" | "notification") {
+                if matches!(name, "present" | "compose" | "open" | "notification") {
                     self.pending.borrow_mut().push((name.to_string(), data));
                 }
             }
@@ -293,12 +297,31 @@ impl Daemon {
         }
     }
 
+    /// Opens `.eml` files in reader windows, starting the window process
+    /// without its main window when there is none.
+    pub fn open_files(self: &Rc<Self>, files: Vec<String>) {
+        if !self.window_open()
+            && let Err(e) = self.spawn_window_for(true)
+        {
+            glib::g_warning!("salutations", "Cannot start the window: {}", e);
+            return;
+        }
+        self.emit("open", files.to_variant());
+    }
+
     fn spawn_window(self: &Rc<Self>) -> Result<(), glib::Error> {
+        self.spawn_window_for(false)
+    }
+
+    fn spawn_window_for(self: &Rc<Self>, readers_only: bool) -> Result<(), glib::Error> {
         let failed = |e: std::io::Error| glib::Error::new(gio::IOErrorEnum::Failed, &e.to_string());
         let (ours, theirs) = std::os::unix::net::UnixStream::pair().map_err(failed)?;
         let exe = std::env::current_exe().map_err(failed)?.with_file_name("salutations-window");
         let launcher = gio::SubprocessLauncher::new(gio::SubprocessFlags::NONE);
         launcher.setenv(ipc::FD_ENV, ipc::FD.to_string(), true);
+        if readers_only {
+            launcher.setenv("SALUTATIONS_READER", "1", true);
+        }
         launcher.take_fd(OwnedFd::from(theirs), unsafe { BorrowedFd::borrow_raw(ipc::FD) });
         let child = launcher.spawn(&[exe.as_os_str()])?;
         log("window process started");
@@ -379,6 +402,28 @@ impl Daemon {
             self.update_hold();
             crate::trim_memory();
             self.try_replace();
+        }
+    }
+
+    /// `app.quit`, which desktops call to end an app, such as GNOME's
+    /// Background Apps. An open window quits as its menu's Quit does, so
+    /// its draft and queued moves are finished first.
+    pub(crate) fn export_quit(self: &Rc<Self>) {
+        let quit = gio::SimpleAction::new("quit", None);
+        let weak = Rc::downgrade(self);
+        quit.connect_activate(move |_, _| {
+            if let Some(d) = weak.upgrade() {
+                d.app_quit();
+            }
+        });
+        self.app.add_action(&quit);
+    }
+
+    pub(crate) fn app_quit(&self) {
+        if self.window_open() && self.ready.get() {
+            self.emit("quit", ipc::unit());
+        } else {
+            self.quit();
         }
     }
 
@@ -702,7 +747,15 @@ impl Daemon {
             }
             "shown" => {
                 let (active, folders) = args!((bool, Vec<(String, String)>));
+                let before: Vec<String> = self.shown.borrow().folders.iter().map(|(a, _)| a.clone()).collect();
+                let mut added: Vec<String> = folders.iter().map(|(a, _)| a.clone()).filter(|a| !before.contains(a)).collect();
+                added.dedup();
                 *self.shown.borrow_mut() = Shown { active, folders };
+                for uid in added {
+                    if let Some(a) = self.engine.account(&uid) {
+                        self.refresh_related_folders(&a);
+                    }
+                }
                 Ok(unit)
             }
             "set_flags" => {
@@ -757,6 +810,12 @@ impl Daemon {
                 let threads: Vec<Thread> = camel::thread_folder(&f).iter().filter_map(conv).collect();
                 Ok(ipc::flatten_threads(&threads).to_variant())
             }
+            "related" => {
+                let (uid, name) = args!((String, String));
+                let a = self.account(&uid)?;
+                let f = self.folder(&uid, &name).await?;
+                Ok(self.related(&a, &f).await?.to_variant())
+            }
             "message" => {
                 let (uid, name, u) = args!((String, String, String));
                 let f = self.folder(&uid, &name).await?;
@@ -767,13 +826,16 @@ impl Daemon {
                 }
             }
             "append" => {
-                let (uid, name, data, flags) = args!((String, String, glib::Variant, u32));
+                let (uid, name, data, flags, keywords) = args!((String, String, glib::Variant, u32, Vec<String>));
                 let f = self.folder(&uid, &name).await?;
                 let msg = parse_message(data.fixed_array::<u8>().map_err(|_| bad())?)?;
                 if let Some(k) = key_of(&msg) {
                     self.expect(&uid, &name, [k]);
                 }
-                let new = send::append(&f, &msg, flags).await?;
+                let new = send::append(&f, &msg, flags, keywords).await?;
+                if let Ok(a) = self.account(&uid) {
+                    self.related_changed(&a, false);
+                }
                 Ok(new.unwrap_or_default().to_variant())
             }
             "transfer" => {
@@ -933,6 +995,7 @@ impl Daemon {
                 r.decode(&to);
                 let _busy = self.busy();
                 send::transmit(&self.engine.session, &a.account, &msg, f, r).await?;
+                self.related_changed(&a, true);
                 Ok(unit)
             }
             "apply_rule" => {

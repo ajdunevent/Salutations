@@ -34,6 +34,9 @@ pub struct RowData {
     pub sender: String,
     /// Newest first, without the account's own address. Summary rows only.
     pub participants: Vec<Person>,
+    /// The user, when they wrote in the thread: the bottom of its avatar
+    /// stack while there is room. Summary rows only.
+    pub me: Option<Person>,
     pub date: i64,
     pub subject: String,
     pub preview: String,
@@ -54,6 +57,20 @@ pub struct RowData {
     pub logos: Vec<Option<String>>,
     /// Titles of the user's labels on the message or thread.
     pub labels: Vec<String>,
+    /// A thread's message from another folder of the account.
+    pub away: Option<Away>,
+    /// A draft from Drafts, outside Drafts; for a Summary row, the thread
+    /// holds one.
+    pub draft: bool,
+}
+
+/// Where a message listed outside its folder is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Away {
+    /// The folder's path, naming each parent.
+    pub path: String,
+    /// The folder pane's icon for it.
+    pub icon: String,
 }
 
 mod imp {

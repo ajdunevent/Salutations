@@ -60,16 +60,28 @@
 
   <screenshots>
     <screenshot type="default">
-      <caption>A conversation on the desktop, in light and dark styles</caption>
-      <image>https://dev.dunevent.net/aj/Salutations/raw/branch/main/data/screenshots/desktop.png</image>
+      <caption>The inbox, a message, and the composer on a phone</caption>
+      <image>https://dev.dunevent.net/aj/Salutations/raw/branch/main/data/screenshots/mobile.png</image>
     </screenshot>
     <screenshot>
-      <caption>The inbox and a message on a phone, in light and dark styles</caption>
-      <image>https://dev.dunevent.net/aj/Salutations/raw/branch/main/data/screenshots/mobile.png</image>
+      <caption>A conversation on the desktop, in light and dark styles</caption>
+      <image>https://dev.dunevent.net/aj/Salutations/raw/branch/main/data/screenshots/desktop.png</image>
     </screenshot>
   </screenshots>
 
   <releases>
+    <release version="0.10.0" date="2026-12-27">
+      <description>
+        <p>Threads include their messages from your other folders, such as your replies in Sent and drafts in Drafts, dimmed and marked with their folder's icon; drafts are in italics, and so is a thread holding one. Open one to read it where it is, and the message view says which folder that is. Thread titles leave out the "Re:" and "Fwd:" prefixes their messages gathered, in many languages.</p>
+        <p>Attached images open in a viewer of their own: swipe or use the arrow keys to go through every image in the message, pinch or scroll to zoom, and watch animated images play. It is dark, as media viewers usually are.</p>
+        <p>Mail files open in a window of their own, without the rest of Salutations, and can be imported from there. Any message can be opened in a new window too, which follows it when it is moved.</p>
+        <p>Imported messages are no longer trusted as if your provider had checked them: a sender verification the file claims is ignored, while a failed one is still shown, and the sender verification menu says the message was imported.</p>
+        <p>Quitting Salutations from outside its window now withdraws its notifications and clears the unread count on the dock icon, as its own Quit does.</p>
+        <p>A thread you wrote in, from any of your addresses, shows your avatar at the bottom of its stack, while there is room for it. With three or more people in a thread, you count among the others in its sender line.</p>
+        <p>Folders chosen with "Use as" are kept with your other settings, so copying Salutations' settings folder keeps your whole setup.</p>
+        <p>The composer's fields show their names in small type above what you type, so addresses and subjects get the whole width; an empty field shows its name in its place. Cc and Bcc open from a chevron beside To, which folds away whichever of them is unused. A reply or forward reopened from Drafts is titled as one. On a phone, the To field no longer takes two lines for a single recipient, and the rich text formatting buttons are no longer cut off at the bottom.</p>
+      </description>
+    </release>
     <release version="0.9.2" date="2026-12-25">
       <description>
         <p>After an update, Salutations running in the background restarts as the new version on its own, waiting until no mail is being sent, no window is open, and no notifications are showing.</p>

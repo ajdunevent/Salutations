@@ -150,11 +150,19 @@ reads none of the structs that differ.
 Camel's state goes to `~/.var/app/net.dunevent.Salutations/data/salutations`
 and `~/.var/app/net.dunevent.Salutations/cache/salutations`; deleting both
 resets it. The data directory also
-holds each account's special folders, the messages allowed to load
-remote content, and those whose tracking removal was loosened; the cache
-directory holds remote content and avatars. Preferences and
-remote-content allow lists are in
-`~/.var/app/net.dunevent.Salutations/config/salutations/settings.ini`.
+holds each account's detected special folders, the messages allowed to
+load remote content, those whose tracking removal was loosened, Trash
+origins, unsent-mail marks, and notification state; the cache directory
+holds remote content and avatars. Everything you chose is in
+`~/.var/app/net.dunevent.Salutations/config/salutations`: preferences and
+remote-content allow lists in `settings.ini`, rules in `rules.ini`, and
+folders chosen with "Use as" in `folder-roles.ini`, so copying that folder
+keeps your setup.
+
+Every file Salutations writes carries a format version: a `[format]` group
+with `version=1` in key files, and a first line `# format 1` in line-based
+files. Files without one were written before 1.0 and have the same layout.
+A change of format raises the version, and the new version reads the old.
 
 ## Regenerating the bindings
 

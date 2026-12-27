@@ -279,7 +279,7 @@ fn configured_path() -> std::path::PathBuf {
 /// as written before the refresh default existed.
 pub fn configured(account_uid: &str, what: &str) -> bool {
     let line = marker(account_uid, what);
-    std::fs::read_to_string(configured_path()).is_ok_and(|s| s.lines().any(|l| l == line))
+    std::fs::read_to_string(configured_path()).is_ok_and(|s| crate::stored::lines(&s).any(|l| l == line))
 }
 
 fn marker(account_uid: &str, what: &str) -> String {
@@ -290,7 +290,10 @@ pub fn mark_configured(account_uid: &str, what: &str) {
     let p = configured_path();
     let line = marker(account_uid, what);
     let mut s = std::fs::read_to_string(&p).unwrap_or_default();
-    if !s.lines().any(|l| l == line) {
+    if !s.starts_with("# format ") {
+        s.insert_str(0, crate::stored::HEADER);
+    }
+    if !crate::stored::lines(&s).any(|l| l == line) {
         s.push_str(&line);
         s.push('\n');
         if let Some(dir) = p.parent() {

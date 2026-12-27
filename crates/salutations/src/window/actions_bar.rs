@@ -31,6 +31,7 @@ pub(super) struct ActionButtons {
     /// For label accounts.
     label: gtk::Button,
     junk: gtk::Button,
+    move_: gtk::Button,
     read: gtk::Button,
     star: gtk::Button,
     /// Action name, button, and its tooltip, for explaining why an action
@@ -88,7 +89,22 @@ impl ActionButtons {
             ("not-junk", not_junk.clone().upcast(), "Not junk"),
             ("label", label.clone().upcast(), "Labels"),
         ];
-        let this = Self { start, end, trash, trash_menu, delete_permanently, restore, not_junk, archive, label, junk, read, star, tooltips };
+        let this = Self {
+            start,
+            end,
+            trash,
+            trash_menu,
+            delete_permanently,
+            restore,
+            not_junk,
+            archive,
+            label,
+            junk,
+            move_,
+            read,
+            star,
+            tooltips,
+        };
         this.set_place(Place::Ordinary, true);
         this
     }
@@ -135,6 +151,10 @@ impl ActionButtons {
                 None => base.to_string(),
             }));
         }
+    }
+
+    pub fn set_move_tooltip(&self, tip: &str) {
+        self.move_.set_tooltip_text(Some(tip));
     }
 
     /// Shows the Label button, for messages of label accounts.

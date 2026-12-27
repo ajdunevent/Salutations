@@ -43,16 +43,19 @@ pub struct RecipientField {
     /// Changes made by the field itself do not reach `on_changed` twice.
     quiet: Cell<bool>,
     on_changed: RefCell<Option<Rc<dyn Fn()>>>,
+    on_rebuilt: RefCell<Vec<Box<dyn Fn()>>>,
     contact_ctx: RefCell<Option<Rc<crate::contact_menu::Ctx>>>,
 }
 
 impl RecipientField {
     pub fn new() -> Rc<Self> {
         let widget = TileGrid::default();
-        widget.set_stretch_last(120);
+        widget.set_stretch_last(48);
         widget.set_hexpand(true);
         widget.add_css_class("recipients");
-        let entry = gtk::Entry::builder().hexpand(true).has_frame(false).build();
+        // GTK's default minimum of about 150 px put the entry on a line of
+        // its own after the first pill on a phone.
+        let entry = gtk::Entry::builder().hexpand(true).has_frame(false).width_chars(4).build();
         entry.add_css_class("compose-entry");
         let this = Rc::new(Self {
             widget,
@@ -63,6 +66,7 @@ impl RecipientField {
             armed: Cell::new(false),
             quiet: Cell::new(false),
             on_changed: RefCell::new(None),
+            on_rebuilt: RefCell::new(Vec::new()),
         });
         this.connect();
         this.rebuild();
@@ -256,6 +260,19 @@ impl RecipientField {
         if focused {
             self.entry.grab_focus_without_selecting();
         }
+        for f in self.on_rebuilt.borrow().iter() {
+            f();
+        }
+    }
+
+    /// No recipients and nothing typed.
+    pub fn is_empty(&self) -> bool {
+        self.items.borrow().is_empty() && self.entry.text().is_empty()
+    }
+
+    /// Calls `f` whenever the pills change.
+    pub fn connect_rebuilt(&self, f: impl Fn() + 'static) {
+        self.on_rebuilt.borrow_mut().push(Box::new(f));
     }
 
     fn pill(self: &Rc<Self>, index: usize, item: &Item, selected: bool) -> gtk::Widget {

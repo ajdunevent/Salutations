@@ -9,7 +9,8 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use crate::mail::camel::{self, prelude::*};
 
-use crate::message_object::{MessageObject, Person, RowData, RowKind};
+use crate::message_object::{Away, MessageObject, Person, RowData, RowKind};
+use salutations_core::ipc;
 
 const SEEN: u32 = camel::MessageFlags::SEEN.bits();
 const FLAGGED: u32 = camel::MessageFlags::FLAGGED.bits();
@@ -46,6 +47,16 @@ struct Msg {
     hash: u64,
     /// The user's labels on the message: full name and title.
     labels: Vec<(String, String)>,
+    /// Listed with its thread from another folder of the account.
+    away: Option<AwayMsg>,
+}
+
+#[derive(Debug, Clone)]
+struct AwayMsg {
+    path: String,
+    icon: String,
+    /// In Drafts.
+    draft: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -57,8 +68,16 @@ struct Thread {
 }
 
 impl Thread {
+    /// The newest message in the list's own folder.
     fn newest(&self, newest_first: bool) -> &Msg {
-        if newest_first { &self.msgs[0] } else { &self.msgs[self.msgs.len() - 1] }
+        let found = if newest_first { self.own().next() } else { self.own().last() };
+        found.unwrap_or(&self.msgs[0])
+    }
+
+    /// The messages in the list's own folder; actions and unread state
+    /// leave the others out.
+    fn own(&self) -> impl DoubleEndedIterator<Item = &Msg> {
+        self.msgs.iter().filter(|m| m.away.is_none())
     }
 }
 
@@ -66,8 +85,8 @@ impl Thread {
 #[derive(Clone)]
 pub struct Source {
     pub folder: camel::Folder,
-    /// The account's address, never counted as a thread participant.
-    pub own: Option<String>,
+    /// The account's addresses, never counted as thread participants.
+    pub own: Vec<String>,
     /// Shown by each row's date when there are several sources.
     pub label: Option<String>,
 }
@@ -151,8 +170,17 @@ pub struct MessageList {
     /// listed after no longer matching, so reading a message in Unread
     /// does not take it out from under the user.
     kept: RefCell<HashSet<String>>,
+    /// Messages of each source's threads in other folders, by the source's
+    /// (account, folder); see [`crate::remote::related`].
+    related: RefCell<HashMap<(String, String), Vec<crate::remote::Related>>>,
+    /// Bumped by each request for `related`, so an older answer is dropped.
+    related_gen: Cell<u64>,
+    /// A folder's path and icon, by account and full name.
+    folder_lookup: RefCell<Option<FolderLookup>>,
+    me: RefCell<std::rc::Weak<MessageList>>,
 }
 
+type FolderLookup = Rc<dyn Fn(&str, &str) -> Option<(String, String)>>;
 type HiddenFilter = Rc<dyn Fn(&camel::Folder, &str) -> bool>;
 type LabelLookup = Rc<dyn Fn(&camel::Folder, u64) -> Vec<(String, String)>>;
 type QuickHandler = Rc<dyn Fn(Quick, camel::Folder, Vec<String>, bool)>;
@@ -256,7 +284,42 @@ fn msg_from_info(info: &camel::MessageInfo) -> Option<Msg> {
         }),
         hash: info.message_id(),
         labels: Vec::new(),
+        away: None,
     })
+}
+
+fn msg_from_related(info: &ipc::Info, away: AwayMsg) -> Option<Msg> {
+    if info.flags & DELETED != 0 {
+        return None;
+    }
+    Some(Msg {
+        uid: info.uid.clone(),
+        raw: info.uid.clone(),
+        src: 0,
+        from: parse_from(&info.from),
+        date: if info.date_received > 0 { info.date_received } else { info.date_sent },
+        subject: info.subject.clone(),
+        preview: salutations_core::render::clean_preview(&info.preview),
+        flags: info.flags,
+        important: false,
+        forwarded: false,
+        verified: None,
+        hash: info.message_id,
+        labels: Vec::new(),
+        away: Some(away),
+    })
+}
+
+/// The list key of message `uid` of another folder, joining the thread of
+/// source `src`.
+fn away_key(src: usize, folder: &str, uid: &str) -> String {
+    format!("\u{1e}{src}\u{1e}{folder}\u{1e}{uid}")
+}
+
+fn parse_away_key(key: &str) -> Option<(usize, &str, &str)> {
+    let (src, rest) = key.strip_prefix('\u{1e}')?.split_once('\u{1e}')?;
+    let (folder, uid) = rest.rsplit_once('\u{1e}')?;
+    Some((src.parse().ok()?, folder, uid))
 }
 
 impl MessageList {
@@ -305,7 +368,12 @@ impl MessageList {
             in_archive: Cell::new(false),
             read_only: Cell::new(false),
             kept: RefCell::new(HashSet::new()),
+            related: RefCell::new(HashMap::new()),
+            related_gen: Cell::new(0),
+            folder_lookup: RefCell::new(None),
+            me: RefCell::new(std::rc::Weak::new()),
         });
+        *this.me.borrow_mut() = Rc::downgrade(&this);
         this.view.set_factory(Some(&this.factory()));
         if let Some(settings) = gtk::Settings::default() {
             for property in ["gtk-font-name", "gtk-xft-dpi"] {
@@ -540,6 +608,9 @@ impl MessageList {
     /// whole thread, and whether they are the checked set.
     fn row_targets(&self, row: &MessageObject) -> (Vec<String>, bool, bool) {
         let d = row.data();
+        if d.away.is_some() {
+            return (Vec::new(), false, false);
+        }
         let (uids, thread) = match &d.uid {
             Some(uid) => (vec![uid.clone()], false),
             None => (self.thread_uids(&d.thread), true),
@@ -560,7 +631,7 @@ impl MessageList {
     pub fn neighbor(&self, folder: &camel::Folder, uids: &[String]) -> Option<String> {
         let uids: Vec<String> = uids.iter().filter_map(|u| self.key(folder, u)).collect();
         let st = self.state.borrow();
-        let order: Vec<&str> = st.threads.iter().flat_map(|t| t.msgs.iter().map(|m| m.uid.as_str())).collect();
+        let order: Vec<&str> = st.threads.iter().flat_map(|t| t.own().map(|m| m.uid.as_str())).collect();
         let last = order.iter().rposition(|u| uids.iter().any(|x| x == u))?;
         let first = order.iter().position(|u| uids.iter().any(|x| x == u))?;
         order[last + 1..]
@@ -684,7 +755,7 @@ impl MessageList {
             let mut checked = self.checked.borrow_mut();
             checked.clear();
             if on {
-                checked.extend(st.threads.iter().flat_map(|t| t.msgs.iter().map(|m| m.uid.clone())));
+                checked.extend(st.threads.iter().flat_map(|t| t.own().map(|m| m.uid.clone())));
             }
         }
         self.sync_checks();
@@ -696,7 +767,7 @@ impl MessageList {
             let st = self.state.borrow();
             let mut checked = self.checked.borrow_mut();
             checked.clear();
-            let all = st.threads.iter().flat_map(|t| t.msgs.iter());
+            let all = st.threads.iter().flat_map(|t| t.own());
             checked.extend(all.filter(|m| kind.matches(m.flags & SEEN == 0, m.flags & FLAGGED != 0)).map(|m| m.uid.clone()));
         }
         self.sync_checks();
@@ -716,9 +787,9 @@ impl MessageList {
                         (c, c)
                     }
                     None => {
-                        let msgs = st.threads.iter().find(|t| t.key == d.thread).map(|t| &t.msgs);
-                        let n = msgs.map_or(0, |m| m.iter().filter(|m| checked.contains(&m.uid)).count());
-                        let total = msgs.map_or(0, |m| m.len());
+                        let t = st.threads.iter().find(|t| t.key == d.thread);
+                        let n = t.map_or(0, |t| t.own().filter(|m| checked.contains(&m.uid)).count());
+                        let total = t.map_or(0, |t| t.own().count());
                         (n == total && total > 0, n > 0)
                     }
                 };
@@ -745,7 +816,7 @@ impl MessageList {
             .threads
             .iter()
             .find(|t| t.key == key)
-            .map(|t| t.msgs.iter().map(|m| m.uid.clone()).collect())
+            .map(|t| t.own().map(|m| m.uid.clone()).collect())
             .unwrap_or_default()
     }
 
@@ -937,7 +1008,7 @@ impl MessageList {
             RowKind::Single | RowKind::Child => {
                 self.collapse_unless_in(row);
                 self.set_cursor(row);
-                if let Some(uid) = &d.uid {
+                if let Some(uid) = d.uid.as_ref().filter(|_| d.away.is_none()) {
                     self.toggle(uid);
                 }
             }
@@ -956,7 +1027,7 @@ impl MessageList {
             let Some(r) = self.store.item(i).and_downcast::<MessageObject>() else { continue };
             let d = r.data();
             match (&d.uid, d.kind) {
-                (Some(uid), _) => add.push(uid.clone()),
+                (Some(uid), _) if d.away.is_none() => add.push(uid.clone()),
                 (None, RowKind::Summary) if expanded.as_deref() != Some(d.thread.as_str()) => {
                     add.extend(self.thread_uids(&d.thread));
                 }
@@ -992,6 +1063,11 @@ impl MessageList {
     /// The folder and UID of the message with list key `key`.
     pub fn locate(&self, key: &str) -> Option<(camel::Folder, String)> {
         let st = self.state.borrow();
+        if let Some((src, folder, uid)) = parse_away_key(key) {
+            let account = st.sources.get(src)?.folder.account_uid().to_string();
+            drop(st);
+            return Some((camel::Folder::open_sync(&account, folder).ok()?, uid.to_string()));
+        }
         if let [s] = st.sources.as_slice() {
             return Some((s.folder.clone(), key.to_string()));
         }
@@ -1015,7 +1091,7 @@ impl MessageList {
         folder.map(|f| (f, uids))
     }
 
-    pub fn set_folder(&self, folder: Option<&camel::Folder>, own: Option<String>) {
+    pub fn set_folder(&self, folder: Option<&camel::Folder>, own: Vec<String>) {
         let sources = folder.map(|f| vec![Source { folder: f.clone(), own, label: None }]).unwrap_or_default();
         self.set_sources(sources);
     }
@@ -1039,6 +1115,7 @@ impl MessageList {
         }
         self.reload(None);
         self.emit_open(None);
+        self.request_related();
     }
 
     pub fn set_sources(&self, sources: Vec<Source>) {
@@ -1058,6 +1135,7 @@ impl MessageList {
         }
         self.reload(None);
         self.emit_open(None);
+        self.request_related();
     }
 
     pub fn set_order(&self, newest_first: bool, threaded: bool) {
@@ -1069,6 +1147,57 @@ impl MessageList {
         }
         self.reload(keep);
         self.reveal_selected();
+        self.request_related();
+    }
+
+    /// Looks up the folder path and icon shown on messages from other
+    /// folders.
+    pub fn set_folder_lookup(&self, f: impl Fn(&str, &str) -> Option<(String, String)> + 'static) {
+        *self.folder_lookup.borrow_mut() = Some(Rc::new(f));
+    }
+
+    /// Asks again for the threads' messages in other folders of `account`.
+    pub fn refresh_related(&self, account: &str) {
+        if self.state.borrow().sources.iter().any(|s| s.folder.account_uid() == account) {
+            self.request_related();
+        }
+    }
+
+    fn request_related(&self) {
+        let Some(this) = self.me.borrow().upgrade() else { return };
+        let generation = self.related_gen.get() + 1;
+        self.related_gen.set(generation);
+        let (sources, threaded) = {
+            let st = self.state.borrow();
+            (st.sources.iter().map(|s| s.folder.clone()).collect::<Vec<_>>(), st.threaded)
+        };
+        if !threaded {
+            return;
+        }
+        glib::spawn_future_local(async move {
+            let mut found = Vec::new();
+            for f in &sources {
+                let list = crate::remote::related(f).await;
+                found.push(((f.account_uid().to_string(), f.full_name().map(|n| n.to_string()).unwrap_or_default()), list));
+            }
+            if this.related_gen.get() != generation {
+                return;
+            }
+            let changed = {
+                let mut related = this.related.borrow_mut();
+                let mut changed = false;
+                for (k, list) in found {
+                    if related.get(&k) != Some(&list) {
+                        related.insert(k, list);
+                        changed = true;
+                    }
+                }
+                changed
+            };
+            if changed {
+                this.reload(this.selected_uid());
+            }
+        });
     }
 
     fn reveal_selected(&self) {
@@ -1184,10 +1313,10 @@ impl MessageList {
             match d.kind {
                 RowKind::Summary if touched_threads.contains(&d.thread) => {
                     if let Some(t) = st.threads.iter().find(|t| t.key == d.thread) {
-                        row.set_unread(t.msgs.iter().any(|m| m.flags & SEEN == 0));
-                        row.set_starred(t.msgs.iter().any(|m| m.flags & FLAGGED != 0));
-                        row.set_answered(t.msgs.iter().any(|m| m.flags & ANSWERED != 0));
-                        row.set_forwarded(t.msgs.iter().any(|m| m.forwarded));
+                        row.set_unread(t.own().any(|m| m.flags & SEEN == 0));
+                        row.set_starred(t.own().any(|m| m.flags & FLAGGED != 0));
+                        row.set_answered(t.own().any(|m| m.flags & ANSWERED != 0));
+                        row.set_forwarded(t.own().any(|m| m.forwarded));
                     }
                 }
                 RowKind::Single | RowKind::Child => {
@@ -1279,6 +1408,9 @@ impl MessageList {
                 hit
             });
         }
+        if threaded {
+            self.attach_related(&mut threads, &sources);
+        }
         for t in threads.iter_mut() {
             t.msgs.sort_by_key(|m| m.date);
             if newest_first {
@@ -1290,6 +1422,38 @@ impl MessageList {
             threads.reverse();
         }
         st.threads = threads;
+    }
+
+    /// Adds each thread's messages from other folders.
+    fn attach_related(&self, threads: &mut [Thread], sources: &[Source]) {
+        let related = self.related.borrow();
+        if related.is_empty() {
+            return;
+        }
+        let lookup = self.folder_lookup.borrow().clone();
+        let n = sources.len();
+        let by_key: HashMap<String, usize> = threads.iter().enumerate().map(|(i, t)| (t.key.clone(), i)).collect();
+        let mut listed: HashSet<u64> = threads.iter().flat_map(|t| t.msgs.iter().map(|m| m.hash)).filter(|&h| h != 0).collect();
+        for (src, source) in sources.iter().enumerate() {
+            let account = source.folder.account_uid();
+            let name = source.folder.full_name().map(|n| n.to_string()).unwrap_or_default();
+            let Some(list) = related.get(&(account.to_string(), name)) else { continue };
+            for (root, folder, role, info) in list {
+                let Some(&i) = by_key.get(&make_key(n, src, root)) else { continue };
+                if info.message_id != 0 && !listed.insert(info.message_id) {
+                    continue;
+                }
+                let (path, icon) = lookup
+                    .as_ref()
+                    .and_then(|l| l(account, folder))
+                    .unwrap_or_else(|| (folder.clone(), "folder-symbolic".to_string()));
+                let away = AwayMsg { path, icon, draft: role == "drafts" };
+                let Some(mut m) = msg_from_related(info, away) else { continue };
+                m.src = src;
+                m.uid = away_key(src, folder, &info.uid);
+                threads[i].msgs.push(m);
+            }
+        }
     }
 
     fn build_rows(&self) -> Vec<MessageObject> {
@@ -1325,7 +1489,7 @@ impl MessageList {
                 continue;
             }
             let all: Vec<&Msg> = t.msgs.iter().collect();
-            rows.push(with(summary_row(t, st.newest_first, source.own.as_deref(), label), pills(&all)));
+            rows.push(with(summary_row(t, st.newest_first, &source.own, label), pills(&all)));
             if st.expanded.as_deref() == Some(t.key.as_str()) {
                 rows.extend(t.msgs.iter().map(|m| with(single_row(m, RowKind::Child, &t.key, label), pills(&[m]))));
             }
@@ -1476,7 +1640,18 @@ impl MessageList {
                     summary = self.summary_position(&d.thread).unwrap_or(pos);
                 }
                 let Some(summary) = self.expand_if_needed(&d.thread, summary) else { return };
-                let target = if self.state.borrow().newest_first { summary + 1 } else { summary + d.count as u32 };
+                let offset = {
+                    let st = self.state.borrow();
+                    st.threads
+                        .iter()
+                        .find(|t| t.key == d.thread)
+                        .and_then(|t| {
+                            let own = |m: &Msg| m.away.is_none();
+                            if st.newest_first { t.msgs.iter().position(own) } else { t.msgs.iter().rposition(own) }
+                        })
+                        .unwrap_or(0)
+                };
+                let target = summary + 1 + offset as u32;
                 self.select(target);
                 self.open_selected();
             }
@@ -1543,7 +1718,20 @@ impl MessageList {
         if self.compact.get() && self.key_nav.get() {
             return;
         }
-        let target = self.selected_uid().and_then(|k| self.locate(&k));
+        let Some(key) = self.selected_uid() else { return self.emit_open(None) };
+        if let Some((src, folder, uid)) = parse_away_key(&key) {
+            let Some(account) = self.state.borrow().sources.get(src).map(|s| s.folder.account_uid().to_string()) else { return };
+            let Some(this) = self.me.borrow().upgrade() else { return };
+            let (folder, uid) = (folder.to_string(), uid.to_string());
+            glib::spawn_future_local(async move {
+                let Ok(f) = camel::Folder::open(&account, &folder).await else { return };
+                if this.selected_uid().as_deref() == Some(key.as_str()) {
+                    this.emit_open(Some((f, uid)));
+                }
+            });
+            return;
+        }
+        let target = self.locate(&key);
         self.emit_open(target);
     }
 
@@ -1728,7 +1916,7 @@ impl Shape {
         let d = row.data();
         Shape {
             kind: d.kind,
-            avatars: if d.kind == RowKind::Summary { d.participants.len().min(STACK_MAX) } else { 1 },
+            avatars: if d.kind == RowKind::Summary { stack_people(d).0.len() } else { 1 },
             location: d.location.is_some(),
             labels: !d.labels.is_empty(),
         }
@@ -1897,6 +2085,7 @@ fn single_row(m: &Msg, kind: RowKind, thread: &str, account: Option<&str>) -> Me
             uid: Some(m.uid.clone()),
             sender: m.from.display().to_string(),
             participants: vec![m.from.clone()],
+            me: None,
             date: m.date,
             subject: m.subject.clone(),
             preview: m.preview.clone(),
@@ -1908,14 +2097,16 @@ fn single_row(m: &Msg, kind: RowKind, thread: &str, account: Option<&str>) -> Me
             verified: m.verified.clone(),
             logos: Vec::new(),
             labels: Vec::new(),
+            away: m.away.as_ref().map(|a| Away { path: a.path.clone(), icon: a.icon.clone() }),
+            draft: m.away.as_ref().is_some_and(|a| a.draft),
         },
-        m.flags & SEEN == 0,
-        m.flags & FLAGGED != 0,
+        m.away.is_none() && m.flags & SEEN == 0,
+        m.away.is_none() && m.flags & FLAGGED != 0,
     )
-    .responded(m.flags & ANSWERED != 0, m.forwarded)
+    .responded(m.away.is_none() && m.flags & ANSWERED != 0, m.away.is_none() && m.forwarded)
 }
 
-fn summary_row(t: &Thread, newest_first: bool, own: Option<&str>, account: Option<&str>) -> MessageObject {
+fn summary_row(t: &Thread, newest_first: bool, own: &[String], account: Option<&str>) -> MessageObject {
     let newest = t.newest(newest_first);
     let by_recency: Vec<&Msg> = if newest_first {
         t.msgs.iter().collect()
@@ -1923,9 +2114,11 @@ fn summary_row(t: &Thread, newest_first: bool, own: Option<&str>, account: Optio
         t.msgs.iter().rev().collect()
     };
     let mut participants: Vec<Person> = Vec::new();
+    let mut me = None;
     for m in by_recency {
         let email = m.from.email.to_ascii_lowercase();
-        if own.is_some_and(|o| o == email) {
+        if own.contains(&email) {
+            me.get_or_insert_with(|| m.from.clone());
             continue;
         }
         if !participants.iter().any(|p| p.email.eq_ignore_ascii_case(&email)) {
@@ -1934,23 +2127,19 @@ fn summary_row(t: &Thread, newest_first: bool, own: Option<&str>, account: Optio
     }
     if participants.is_empty() {
         participants.push(newest.from.clone());
+        me = None;
     }
     // A forged message from the same address can join a thread, so one
     // unverified message keeps the logo off.
     let logos: Vec<Option<String>> = participants
         .iter()
         .map(|p| {
-            let mut domains = t.msgs.iter().filter(|m| m.from.email.eq_ignore_ascii_case(&p.email)).map(|m| m.verified.clone().flatten());
+            let mut domains = t.own().filter(|m| m.from.email.eq_ignore_ascii_case(&p.email)).map(|m| m.verified.clone().flatten());
             let first = domains.next().flatten()?;
             domains.all(|d| d.as_deref() == Some(first.as_str())).then_some(first)
         })
         .collect();
-    let others = participants.len() - 1;
-    let sender = match others {
-        0 => participants[0].display().to_string(),
-        1 => format!("{} and 1 other", participants[0].display()),
-        n => format!("{} and {n} others", participants[0].display()),
-    };
+    let sender = sender_line(&participants, me.is_some());
     MessageObject::new(
         RowData {
             kind: RowKind::Summary,
@@ -1958,8 +2147,9 @@ fn summary_row(t: &Thread, newest_first: bool, own: Option<&str>, account: Optio
             uid: None,
             sender,
             participants,
+            me,
             date: newest.date,
-            subject: newest.subject.clone(),
+            subject: salutations_core::subject::thread_subject(&newest.subject),
             preview: newest.preview.clone(),
             count: t.msgs.len(),
             attachment: t.msgs.iter().any(|m| m.flags & ATTACHMENTS != 0),
@@ -1969,11 +2159,13 @@ fn summary_row(t: &Thread, newest_first: bool, own: Option<&str>, account: Optio
             verified: None,
             logos,
             labels: Vec::new(),
+            away: None,
+            draft: t.msgs.iter().any(|m| m.away.as_ref().is_some_and(|a| a.draft)),
         },
-        t.msgs.iter().any(|m| m.flags & SEEN == 0),
-        t.msgs.iter().any(|m| m.flags & FLAGGED != 0),
+        t.own().any(|m| m.flags & SEEN == 0),
+        t.own().any(|m| m.flags & FLAGGED != 0),
     )
-    .responded(t.msgs.iter().any(|m| m.flags & ANSWERED != 0), t.msgs.iter().any(|m| m.forwarded))
+    .responded(t.own().any(|m| m.flags & ANSWERED != 0), t.own().any(|m| m.forwarded))
 }
 
 pub fn format_date(ts: i64) -> String {
@@ -2006,7 +2198,7 @@ impl MessageList {
     /// BIMI logo can show on it. Never asks the server.
     fn check_verification(self: &Rc<Self>, row: &MessageObject, widget: &gtk::Widget) {
         let d = row.data();
-        if d.verified.is_some() || d.kind == RowKind::Summary || !salutations_core::Settings::get().avatar_bimi {
+        if d.verified.is_some() || d.kind == RowKind::Summary || d.away.is_some() || !salutations_core::Settings::get().avatar_bimi {
             return;
         }
         let (Some(uid), Some(person)) = (d.uid.clone(), d.participants.first().cloned()) else { return };
@@ -2068,12 +2260,39 @@ fn find_avatar(w: &gtk::Widget) -> Option<adw::Avatar> {
     None
 }
 
-/// Avatars for a summary row: newest on top, older ones peeking out below.
-/// From `STACK_MAX + 1` participants on, the layers under the top one fade.
-/// `logos` holds, by person, the domain whose logo the avatar may show.
-pub fn avatar_stack(people: &[Person], logos: &[Option<String>]) -> gtk::Widget {
-    let count = people.len().min(STACK_MAX);
-    let fade = people.len() > STACK_MAX;
+/// "Priya and 2 others": the newest sender other than the user, and
+/// everyone else. With one other person, the user is not counted.
+fn sender_line(others: &[Person], me: bool) -> String {
+    let people = others.len() + usize::from(me);
+    let rest = if people >= 3 { people - 1 } else { others.len().saturating_sub(1) };
+    let first = others.first().map(Person::display).unwrap_or_default();
+    match rest {
+        0 => first.to_string(),
+        1 => format!("{first} and 1 other"),
+        n => format!("{first} and {n} others"),
+    }
+}
+
+/// A summary row's stack: the others, newest first, then the user at the
+/// bottom while there is room; the user is the first left out. With a
+/// logo domain for each, and whether some were left out.
+fn stack_people(d: &RowData) -> (Vec<(Person, Option<String>)>, bool) {
+    let mut people: Vec<(Person, Option<String>)> =
+        d.participants.iter().cloned().zip(d.logos.iter().cloned().chain(std::iter::repeat(None))).collect();
+    if let Some(me) = &d.me {
+        people.push((me.clone(), None));
+    }
+    let more = people.len() > STACK_MAX;
+    people.truncate(STACK_MAX);
+    (people, more)
+}
+
+/// Avatars for a summary row: newest on top, older ones peeking out below,
+/// the user last. When some are left out, the layers under the top one
+/// fade.
+pub fn avatar_stack(d: &RowData) -> gtk::Widget {
+    let (people, fade) = stack_people(d);
+    let count = people.len();
     let step = if count > 1 { (32 / (count as i32 - 1)).min(10) } else { 0 };
     let fixed = gtk::Fixed::new();
     fixed.add_css_class("avatar-stack");
@@ -2081,8 +2300,7 @@ pub fn avatar_stack(people: &[Person], logos: &[Option<String>]) -> gtk::Widget 
     fixed.set_valign(gtk::Align::Start);
     let opacity = [1.0, 0.55, 0.3, 0.15];
     for k in (0..count).rev() {
-        let p = &people[k];
-        let logo = logos.get(k).cloned().flatten();
+        let (p, logo) = &people[k];
         let av = crate::people::avatar_verified(32, &p.name, &p.email, logo.as_deref());
         av.set_show_initials(k == 0);
         if fade {
@@ -2121,7 +2339,7 @@ pub fn row_widget(row: &MessageObject) -> gtk::Widget {
     row.bind_property("checked", &check, "active").sync_create().build();
     row.bind_property("inconsistent", &check, "inconsistent").sync_create().build();
     let avatar: gtk::Widget = match d.kind {
-        RowKind::Summary => avatar_stack(&d.participants, &d.logos),
+        RowKind::Summary => avatar_stack(d),
         RowKind::Child => {
             outer.add_css_class("child");
             let p = &d.participants[0];
@@ -2169,6 +2387,18 @@ pub fn row_widget(row: &MessageObject) -> gtk::Widget {
         a.add_css_class("caption");
         a.add_css_class("dimmed");
         when.append(&a);
+    }
+    if let Some(away) = &d.away {
+        let i = gtk::Image::from_icon_name(&away.icon);
+        let where_ = format!("In {}", away.path);
+        i.set_tooltip_text(Some(&where_));
+        i.update_property(&[gtk::accessible::Property::Label(&where_)]);
+        i.add_css_class("dimmed");
+        when.append(&i);
+        outer.add_css_class("away");
+    }
+    if d.draft {
+        outer.add_css_class("draft");
     }
     when.append(&date);
     if d.important {
@@ -2249,5 +2479,58 @@ pub fn set_unread_class(w: &gtk::Widget, unread: bool) {
         w.add_css_class("unread");
     } else {
         w.remove_css_class("unread");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn summary(others: &[&str], me: bool) -> RowData {
+        let p = |n: &str| Person { name: n.to_string(), email: format!("{n}@example.org") };
+        RowData {
+            kind: RowKind::Summary,
+            thread: "1".into(),
+            uid: None,
+            sender: String::new(),
+            participants: others.iter().map(|n| p(n)).collect(),
+            me: me.then(|| p("me")),
+            date: 0,
+            subject: String::new(),
+            preview: String::new(),
+            count: 2,
+            attachment: false,
+            important: false,
+            location: None,
+            account: None,
+            verified: None,
+            logos: Vec::new(),
+            labels: Vec::new(),
+            away: None,
+            draft: false,
+        }
+    }
+
+    fn names(d: &RowData) -> (Vec<String>, bool) {
+        let (people, more) = stack_people(d);
+        (people.into_iter().map(|(p, _)| p.name).collect(), more)
+    }
+
+    #[test]
+    fn sender_line_counts_the_user_from_three_people() {
+        let p = |n: &str| Person { name: n.to_string(), email: format!("{n}@example.org") };
+        assert_eq!(sender_line(&[p("Priya")], true), "Priya");
+        assert_eq!(sender_line(&[p("Priya"), p("Sam")], true), "Priya and 2 others");
+        assert_eq!(sender_line(&[p("Priya"), p("Sam")], false), "Priya and 1 other");
+        assert_eq!(sender_line(&[p("Priya"), p("Sam"), p("Elena")], true), "Priya and 3 others");
+        assert_eq!(sender_line(&[p("Priya")], false), "Priya");
+    }
+
+    #[test]
+    fn user_is_bottom_of_the_stack_and_first_left_out() {
+        assert_eq!(names(&summary(&["a", "b"], true)), (vec!["a".into(), "b".into(), "me".into()], false));
+        assert_eq!(names(&summary(&["a", "b", "c"], true)), (vec!["a".into(), "b".into(), "c".into(), "me".into()], false));
+        assert_eq!(names(&summary(&["a", "b", "c", "d"], true)), (vec!["a".into(), "b".into(), "c".into(), "d".into()], true));
+        assert_eq!(names(&summary(&["a"], false)), (vec!["a".into()], false));
     }
 }

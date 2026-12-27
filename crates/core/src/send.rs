@@ -171,9 +171,12 @@ pub async fn transmit(
 
 /// Appends `msg` to `folder` with `flags`; returns the new UID when the
 /// server reports it.
-pub async fn append(folder: &camel::Folder, msg: &camel::MimeMessage, flags: u32) -> Result<Option<String>, glib::Error> {
+pub async fn append(folder: &camel::Folder, msg: &camel::MimeMessage, flags: u32, keywords: Vec<String>) -> Result<Option<String>, glib::Error> {
     let (f, m) = (folder.clone(), msg.clone());
-    gio::spawn_blocking(move || f.append_message_sync(&m, flags, None::<&gio::Cancellable>))
+    gio::spawn_blocking(move || {
+        let keywords: Vec<&str> = keywords.iter().map(String::as_str).collect();
+        f.append_message_sync(&m, flags, &keywords, None::<&gio::Cancellable>)
+    })
         .await
         .map_err(panicked)?
 }
