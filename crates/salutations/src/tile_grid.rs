@@ -26,6 +26,13 @@ mod imp {
         /// Rows and hidden tiles last reported.
         pub reported: Cell<(usize, usize)>,
         pub on_overflow: RefCell<Option<Overflow>>,
+        /// With two or more tiles, each takes at most half a row, squeezed
+        /// with [`squeeze`] as far as needed first.
+        pub two_columns: Cell<bool>,
+        /// Each tile's squeeze level, changed only between layouts: GTK
+        /// keeps a widget's old measurements when it changes during one.
+        pub levels: RefCell<Vec<u8>>,
+        pub wanted: RefCell<Vec<u8>>,
     }
 
     #[glib::object_subclass]
@@ -50,9 +57,23 @@ mod imp {
             let (mut row, mut x, mut height) = (0usize, 0i32, 0i32);
             let tiles = self.tiles.borrow();
             let last = tiles.len().saturating_sub(1);
+            let half = (self.two_columns.get() && tiles.len() > 1 && width > 0).then(|| (width - SPACING) / 2);
+            let levels = self.levels.borrow();
+            let mut wanted = Vec::with_capacity(tiles.len());
             for (i, t) in tiles.iter().enumerate() {
-                let (min, nat, _, _) = t.measure(gtk::Orientation::Horizontal, -1);
-                let mut w = if width > 0 { nat.min(width).max(min) } else { nat };
+                let (min, mut nat, _, _) = t.measure(gtk::Orientation::Horizontal, -1);
+                if self.two_columns.get() {
+                    let full = nat + SAVED[levels.get(i).copied().unwrap_or(0) as usize];
+                    let level = match half {
+                        Some(half) => (0..SAVED.len()).find(|&l| full - SAVED[l] <= half).unwrap_or(SAVED.len() - 1),
+                        None if width > 0 => 0,
+                        None => levels.get(i).copied().unwrap_or(0) as usize,
+                    };
+                    nat = full - SAVED[level];
+                    wanted.push(level as u8);
+                }
+                let cap = half.unwrap_or(width);
+                let mut w = if width > 0 { nat.min(cap).max(min) } else { nat };
                 if let Some(least) = self.stretch_last.get().filter(|_| i == last && width > 0) {
                     let rest = width - x;
                     w = if rest >= least.max(min) { rest } else { width };
@@ -64,6 +85,25 @@ mod imp {
                 out.push((row, w));
                 x += w + SPACING;
                 height = height.max(t.measure(gtk::Orientation::Vertical, w).1);
+            }
+            drop(levels);
+            // Measured without a width, nothing tells how much to squeeze.
+            if self.two_columns.get() && width > 0 && *self.wanted.borrow() != wanted {
+                *self.wanted.borrow_mut() = wanted;
+                let obj = self.obj().downgrade();
+                glib::idle_add_local_once(move || {
+                    let Some(o) = obj.upgrade() else { return };
+                    let imp = o.imp();
+                    let wanted = imp.wanted.borrow().clone();
+                    if *imp.levels.borrow() == wanted {
+                        return;
+                    }
+                    for (t, l) in imp.tiles.borrow().iter().zip(&wanted) {
+                        squeeze(t, *l);
+                    }
+                    *imp.levels.borrow_mut() = wanted;
+                    o.queue_resize();
+                });
             }
             (out, height)
         }
@@ -158,6 +198,13 @@ impl TileGrid {
             // Child order sets focus and drawing order.
             t.insert_before(self, self.first_child().as_ref());
         }
+        if self.imp().two_columns.get() {
+            for t in &tiles {
+                squeeze(t, 0);
+            }
+        }
+        *self.imp().levels.borrow_mut() = vec![0; tiles.len()];
+        self.imp().wanted.borrow_mut().clear();
         *self.imp().tiles.borrow_mut() = tiles;
         self.queue_resize();
     }
@@ -177,6 +224,12 @@ impl TileGrid {
         self.imp().expanded.get()
     }
 
+    /// See `two_columns`.
+    pub fn set_two_columns(&self, on: bool) {
+        self.imp().two_columns.set(on);
+        self.queue_resize();
+    }
+
     /// Called with the number of rows and of hidden tiles when they change.
     pub fn connect_overflow(&self, f: impl Fn(usize, usize) + 'static) {
         *self.imp().on_overflow.borrow_mut() = Some(Box::new(f));
@@ -193,23 +246,73 @@ pub fn file_label(name: &str, size: Option<&str>, mime: &str) -> gtk::Box {
         _ => gio::content_type_guess(Some(name), None).0,
     };
     let b = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    b.add_css_class("file-label");
     let icon = gtk::Image::from_gicon(&gio::content_type_get_icon(&kind));
     icon.set_pixel_size(32);
+    icon.add_css_class("file-icon");
     b.append(&icon);
     let text = gtk::Box::new(gtk::Orientation::Vertical, 0);
     text.set_valign(gtk::Align::Center);
-    text.append(
-        &gtk::Label::builder()
-            .label(name)
-            .xalign(0.0)
-            .ellipsize(gtk::pango::EllipsizeMode::Middle)
-            .max_width_chars(22)
-            .tooltip_text(name)
-            .build(),
-    );
+    // Shortened before the extension, which stays.
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 && name.len() - i <= 6 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    line.set_tooltip_text(Some(name));
+    line.append(&gtk::Label::builder().label(stem).xalign(0.0).ellipsize(gtk::pango::EllipsizeMode::End).max_width_chars(20).build());
+    if !ext.is_empty() {
+        line.append(&gtk::Label::new(Some(ext)));
+    }
+    text.append(&line);
     if let Some(size) = size {
         text.append(&gtk::Label::builder().label(size).xalign(0.0).css_classes(["size", "dimmed"]).build());
     }
     b.append(&text);
     b
+}
+
+/// The width each squeeze level saves: less padding (12 + 2 px), then a
+/// smaller icon, less space after it, and less padding (8 + 4 + 2 + 2 px).
+/// Kept in step with [`squeeze`].
+const SAVED: [i32; 3] = [0, 14, 30];
+
+/// Sets an attachment tile's padding (its first and last child's margins,
+/// which take effect at once, as style classes do not) and icon size for
+/// squeeze `level`.
+fn squeeze(tile: &gtk::Widget, level: u8) {
+    // Flat buttons in tiles have 2 px side padding (style.css), so level 0
+    // adds the rest of a button's usual 10 px to the start.
+    let (start, end, vertical) = match level {
+        0 => (18, 6, 6),
+        1 => (6, 4, 4),
+        _ => (4, 2, 4),
+    };
+    if let (Some(first), Some(last)) = (tile.first_child(), tile.last_child()) {
+        first.set_margin_start(start);
+        last.set_margin_end(end);
+        for c in [&first, &last] {
+            c.set_margin_top(vertical);
+            c.set_margin_bottom(vertical);
+        }
+    }
+    fn find(w: &gtk::Widget, class: &str) -> Option<gtk::Widget> {
+        if w.has_css_class(class) {
+            return Some(w.clone());
+        }
+        let mut c = w.first_child();
+        while let Some(x) = c {
+            if let Some(f) = find(&x, class) {
+                return Some(f);
+            }
+            c = x.next_sibling();
+        }
+        None
+    }
+    if let Some(icon) = find(tile, "file-icon").and_downcast::<gtk::Image>() {
+        icon.set_pixel_size(if level < 2 { 32 } else { 24 });
+    }
+    if let Some(b) = find(tile, "file-label").and_downcast::<gtk::Box>() {
+        b.set_spacing(if level < 2 { 8 } else { 4 });
+    }
 }

@@ -379,6 +379,7 @@ impl Composer {
         let spelling = spell_checker(&buffer, &view);
 
         let tiles = crate::tile_grid::TileGrid::default();
+        tiles.set_two_columns(true);
         let show_all = gtk::Button::builder().halign(gtk::Align::Start).css_classes(["flat"]).visible(false).build();
         let attachments_box = gtk::Box::new(gtk::Orientation::Vertical, 6);
         attachments_box.set_margin_start(12);

@@ -1,16 +1,26 @@
+<p align="center">
+  <img src="crates/salutations/data/icons/scalable/apps/net.dunevent.Salutations.svg" width="128" alt="Salutations icon">
+</p>
+
 # Salutations
 
 **Lean mail for GNOME Online Accounts**
 
-![The inbox, a message, and the composer on a phone](data/screenshots/mobile.png)
+<p align="center">
+  <img src="data/screenshots/phone-inbox.png" width="250" alt="The inbox on a phone">
+  <img src="data/screenshots/phone-message.png" width="250" alt="A message on a phone">
+  <img src="data/screenshots/phone-composer.png" width="250" alt="Replying in rich text on a phone">
+</p>
 
-Salutations reads and sends mail from the accounts you have already added
-in GNOME Online Accounts. There is nothing else to set up: switch Mail on
+Salutations reads and sends mail from the accounts you've added to GNOME
+Online Accounts. There is nothing else to set up: switch Mail on
 for an account in Settings and it shows up, folders and all.
 
 ## Made for phones as much as desktops
 
-![A conversation on the desktop, in light and dark styles](data/screenshots/desktop.png)
+<p align="center">
+  <img src="data/screenshots/desktop.png" width="760" alt="A conversation on the desktop, in light and dark styles">
+</p>
 
 - An adaptive layout: three panes on a wide screen, the message beside or
   below the list, and one pane at a time on a phone.
@@ -39,6 +49,10 @@ for an account in Settings and it shows up, folders and all.
 
 - Threaded or flat lists, newest or oldest first, with filters for
   unread, starred, and messages with attachments.
+- Labels on Gmail, Proton Mail, and Fastmail work as labels, not as
+  folders full of copies: each message is listed once with its labels
+  beside it, a label bar narrows the list to the labels you pick, and
+  labels are added or removed from any message.
 - Star, mark read, move, archive, Junk, and Trash, all with undo. The list
   responds at once, so clearing out a full inbox never waits on the
   server.
@@ -80,7 +94,8 @@ for an account in Settings and it shows up, folders and all.
 - Notifications for new mail with the sender's avatar, sound switchable
   per account, and an unread count on the dock icon.
 - Works with self-signed servers you have accepted in GNOME Online
-  Accounts, such as Proton Mail Bridge.
+  Accounts, such as [Pont](https://dev.dunevent.net/aj/Pont) and
+  [Proton Mail Bridge](https://proton.me/mail/bridge).
 
 ## Installing
 
@@ -89,6 +104,22 @@ for an account in Settings and it shows up, folders and all.
 | <a href="https://ajdunevent.github.io/AJHub/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://ajdunevent.github.io/AJHub/badges/button-dark.svg"><img src="https://ajdunevent.github.io/AJHub/badges/button-light.svg" alt="AJHub, published with FrogPak" height="48"></picture></a> | <a href="https://furihub.github.io/repo/"><picture><source media="(prefers-color-scheme: dark)" srcset="https://furihub.github.io/repo/badges/button-dark.svg"><img src="https://furihub.github.io/repo/badges/button-light.svg" alt="FuriHub, published with FrogPak" height="48"></picture></a> |
 | --- | --- |
 | x86_64 & aarch64 | aarch64 only |
+
+## Permissions
+
+| Permission | Used for |
+| --- | --- |
+| `--share=network` | Connecting to mail servers, key servers, and avatar services you turn on |
+| `--share=ipc`, `--socket=wayland`, `--socket=fallback-x11`, `--device=dri` | Display |
+| `--talk-name=org.gnome.OnlineAccounts`, `--talk-name=org.gnome.evolution.dataserver.Sources5` | Your mail accounts and their sign-ins |
+| `--talk-name=org.gnome.evolution.dataserver.AddressBook10`, `--filesystem=xdg-cache/evolution/addressbook:ro` | Completing recipients, and contact photos as avatars |
+| `--talk-name=org.gnome.Contacts.SearchProvider` | Showing a sender in Contacts |
+| `--filesystem=~/.gnupg`, `--socket=pcsc` | Your OpenPGP keys, including smartcards such as YubiKeys |
+| `--talk-name=org.gnome.keyring.SystemPrompter`, `--talk-name=org.freedesktop.secrets` | Asking for your key's passphrase, and remembering it if you choose |
+| `--talk-name=org.freedesktop.Notifications` | New mail notifications, with their sound and picture |
+| `--talk-name=com.canonical.Unity` | The unread count on the dock icon |
+| `--talk-name=org.gnome.Settings` | Opening the Online Accounts and Apps pages in Settings |
+| `--system-talk-name=org.freedesktop.login1` | Checking for mail after the device wakes |
 
 ## Feedback and support
 

@@ -392,7 +392,14 @@ struct Page {
 
 impl Page {
     fn new(data: Attachment) -> Rc<Page> {
-        let picture = gtk::Picture::builder().content_fit(gtk::ContentFit::ScaleDown).can_shrink(true).build();
+        let picture = gtk::Picture::builder()
+            .content_fit(gtk::ContentFit::ScaleDown)
+            .can_shrink(true)
+            .margin_top(24)
+            .margin_bottom(24)
+            .margin_start(24)
+            .margin_end(24)
+            .build();
         let scrolled = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vscrollbar_policy(gtk::PolicyType::Never)
@@ -512,6 +519,9 @@ impl Page {
         let weak = Rc::downgrade(self);
         self.scrolled.hadjustment().connect_changed(move |_| {
             if let Some(this) = weak.upgrade() {
+                if this.zoom.get().is_none() {
+                    this.set_margins(this.margin());
+                }
                 this.apply_anchor();
             }
         });
@@ -632,8 +642,24 @@ impl Page {
     /// The scale that fits the image in the page, never enlarging it.
     fn fit(&self) -> f64 {
         let (w, h) = self.size.get();
-        let (aw, ah) = (self.scrolled.width().max(1) as f64, self.scrolled.height().max(1) as f64);
+        let margin = 2.0 * self.margin() as f64;
+        let (aw, ah) = ((self.scrolled.width() as f64 - margin).max(1.0), (self.scrolled.height() as f64 - margin).max(1.0));
         (aw / w).min(ah / h).min(1.0)
+    }
+
+    /// Black on every side of a fitted image, so it does not look cut off.
+    fn margin(&self) -> i32 {
+        if self.scrolled.width() < 600 { 12 } else { 24 }
+    }
+
+    fn set_margins(&self, m: i32) {
+        let p = &self.picture;
+        if p.margin_top() != m || p.margin_start() != m {
+            p.set_margin_top(m);
+            p.set_margin_bottom(m);
+            p.set_margin_start(m);
+            p.set_margin_end(m);
+        }
     }
 
     fn scale(&self) -> f64 {
@@ -658,6 +684,7 @@ impl Page {
             self.zoom.set(None);
             self.anchor.set(None);
             self.picture.set_size_request(-1, -1);
+            self.set_margins(self.margin());
             self.picture.set_content_fit(gtk::ContentFit::ScaleDown);
             self.picture.set_halign(gtk::Align::Fill);
             self.picture.set_valign(gtk::Align::Fill);
@@ -677,6 +704,7 @@ impl Page {
         let (ix, iy) = ((h + x - ox) / old, (v + y - oy) / old);
         self.zoom.set(Some(z));
         self.anchor.set(Some((ix, iy, x, y)));
+        self.set_margins(0);
         self.picture.set_content_fit(gtk::ContentFit::Fill);
         // Centred, or the viewport stretches an image smaller than itself.
         self.picture.set_halign(gtk::Align::Center);

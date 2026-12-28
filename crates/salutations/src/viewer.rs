@@ -592,6 +592,7 @@ impl Viewer {
         }
 
         let tiles = crate::tile_grid::TileGrid::default();
+        tiles.set_two_columns(true);
         let show_all = gtk::Button::builder().css_classes(["flat"]).visible(false).build();
         let save_all = gtk::Button::builder().label("Save all…").css_classes(["flat"]).build();
         let below = gtk::Box::new(gtk::Orientation::Horizontal, 6);

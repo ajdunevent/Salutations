@@ -104,10 +104,16 @@ button.table-cell { min-width: 20px; min-height: 20px; padding: 0; border-radius
 button.table-cell.picked { background: alpha(var(--accent-bg-color), 0.45); box-shadow: inset 0 0 0 1px var(--accent-bg-color); }
 
 .attachment-tile {
-  padding: 6px 6px 6px 10px;
+  /* Set as the children's margins, which squeezing changes. */
+  padding: 0;
   border-radius: 8px;
   background: var(--card-bg-color);
   box-shadow: 0 0 0 1px var(--card-shade-color);
+}
+
+.attachment-tile > button.flat:not(.circular) {
+  padding-left: 2px;
+  padding-right: 2px;
 }
 
 .attachment-tile .size {
