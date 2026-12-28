@@ -64,6 +64,14 @@ pub fn show(from: &impl IsA<gtk::Widget>, source: Source, images: Vec<Attachment
     gallery.set_origin(&origin);
     gallery.load(source, images, index);
     gallery.window.present();
+    // GTK focuses the first button, the Save menu, whose focus ring the
+    // arrow keys then showed; the keys need no focus.
+    let w = gallery.window.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(w) = w.upgrade() {
+            gtk::prelude::GtkWindowExt::set_focus(&w, None::<&gtk::Widget>);
+        }
+    });
 }
 
 /// Closes the image window when its message was trashed, deleted, or
@@ -90,7 +98,16 @@ struct Gallery {
     source: RefCell<Option<Source>>,
     origin: RefCell<Option<(glib::WeakRef<gtk::Window>, glib::SignalHandlerId)>>,
     hide_buttons: RefCell<Option<glib::SourceId>>,
+    /// Lit while a swipe pulls past the first or last image: before the
+    /// first, after the last.
+    glows: [gtk::Box; 2],
+    /// Where the swipe started, or the touchpad's travel so far.
+    swipe: Cell<Option<(f64, bool)>>,
+    fade: RefCell<Option<adw::TimedAnimation>>,
 }
+
+/// How far a pull lights the edge fully, in px.
+const GLOW_PULL: f64 = 160.0;
 
 impl Gallery {
     fn new(origin: &gtk::Window) -> Rc<Gallery> {
@@ -112,6 +129,7 @@ impl Gallery {
                 .margin_start(12)
                 .margin_end(12)
                 .visible(false)
+                .focus_on_click(false)
                 .build();
             b.add_css_class("osd");
             b.add_css_class("circular");
@@ -120,6 +138,12 @@ impl Gallery {
         let prev = arrow("go-previous-symbolic", "Previous image", gtk::Align::Start);
         let next = arrow("go-next-symbolic", "Next image", gtk::Align::End);
         let overlay = gtk::Overlay::builder().child(&carousel).build();
+        let glow = |side: &str, align: gtk::Align| {
+            let g = gtk::Box::builder().halign(align).can_target(false).opacity(0.0).css_classes(["edge-glow", side]).build();
+            overlay.add_overlay(&g);
+            g
+        };
+        let glows = [glow("start", gtk::Align::Start), glow("end", gtk::Align::End)];
         overlay.add_overlay(&prev);
         overlay.add_overlay(&next);
 
@@ -148,6 +172,9 @@ impl Gallery {
             source: RefCell::new(None),
             origin: RefCell::new(None),
             hide_buttons: RefCell::new(None),
+            glows,
+            swipe: Cell::new(None),
+            fade: RefCell::new(None),
         });
         this.install(&overlay);
         this
@@ -204,6 +231,20 @@ impl Gallery {
                 this.page_changed(index as usize);
             }
         });
+
+        // The carousel stops at its ends without a sign; the swipe is
+        // followed from raw events, since the carousel claims it and GTK
+        // then cancels other gestures.
+        let raw = gtk::EventControllerLegacy::new();
+        raw.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(self);
+        raw.connect_event(move |_, event| {
+            if let Some(this) = weak.upgrade() {
+                this.follow_swipe(event);
+            }
+            glib::Propagation::Proceed
+        });
+        overlay.add_controller(raw);
 
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
@@ -280,6 +321,75 @@ impl Gallery {
             self.carousel.scroll_to(&page.widget, false);
         }
         self.page_changed(index);
+    }
+
+    fn follow_swipe(self: &Rc<Self>, event: &gdk::Event) {
+        use gdk::EventType as T;
+        let zoomed = self.pages.borrow().get(self.current()).is_some_and(|p| p.zoom.get().is_some());
+        let x = || event.position().map(|(x, _)| x).unwrap_or(0.0);
+        match event.event_type() {
+            T::TouchBegin => self.swipe.set(Some((x(), false))),
+            T::ButtonPress if event.downcast_ref::<gdk::ButtonEvent>().is_some_and(|b| b.button() == gdk::BUTTON_PRIMARY) => {
+                self.swipe.set(Some((x(), false)))
+            }
+            T::TouchUpdate | T::MotionNotify => {
+                if let Some((start, false)) = self.swipe.get()
+                    && !zoomed
+                {
+                    self.set_pull(x() - start);
+                }
+            }
+            T::Scroll => {
+                let Some(scroll) = event.downcast_ref::<gdk::ScrollEvent>() else { return };
+                if scroll.unit() != gdk::ScrollUnit::Surface || zoomed {
+                    return;
+                }
+                if scroll.is_stop() {
+                    self.release_pull();
+                    return;
+                }
+                let (dx, _) = scroll.deltas();
+                let travel = match self.swipe.get() {
+                    Some((t, true)) => t - dx,
+                    _ => -dx,
+                };
+                self.swipe.set(Some((travel, true)));
+                self.set_pull(travel);
+            }
+            T::TouchEnd | T::TouchCancel | T::ButtonRelease => self.release_pull(),
+            _ => {}
+        }
+    }
+
+    /// Lights the edge for a swipe `dx` px long (rightward positive), when
+    /// it pulls past the first or last image.
+    fn set_pull(&self, dx: f64) {
+        if let Some(a) = self.fade.borrow_mut().take() {
+            a.pause();
+        }
+        let (index, n) = (self.current(), self.pages.borrow().len());
+        let start = if dx > 0.0 && index == 0 { dx } else { 0.0 };
+        let end = if dx < 0.0 && index + 1 >= n { -dx } else { 0.0 };
+        for (g, pull) in self.glows.iter().zip([start, end]) {
+            show_glow(g, (pull / GLOW_PULL).min(1.0));
+        }
+    }
+
+    fn release_pull(self: &Rc<Self>) {
+        self.swipe.set(None);
+        let lit: Vec<(gtk::Box, f64)> = self.glows.iter().map(|g| (g.clone(), g.opacity())).filter(|(_, o)| *o > 0.0).collect();
+        if lit.is_empty() {
+            return;
+        }
+        let target = adw::CallbackAnimationTarget::new(move |p| {
+            for (g, from) in &lit {
+                show_glow(g, from * (1.0 - p));
+            }
+        });
+        let a = adw::TimedAnimation::builder().widget(&self.window).value_from(0.0).value_to(1.0).duration(320).target(&target).build();
+        a.set_easing(adw::Easing::EaseOutCubic);
+        a.play();
+        *self.fade.borrow_mut() = Some(a);
     }
 
     fn current(&self) -> usize {
@@ -403,6 +513,7 @@ impl Page {
         let scrolled = gtk::ScrolledWindow::builder()
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vscrollbar_policy(gtk::PolicyType::Never)
+            .kinetic_scrolling(false)
             .child(&picture)
             .hexpand(true)
             .vexpand(true)
@@ -689,6 +800,8 @@ impl Page {
             self.picture.set_halign(gtk::Align::Fill);
             self.picture.set_valign(gtk::Align::Fill);
             self.scrolled.set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
+            // Its touch panning took touches from the carousel's swipe.
+            self.scrolled.set_kinetic_scrolling(false);
             if let Some(c) = carousel {
                 c.set_interactive(true);
             }
@@ -711,6 +824,7 @@ impl Page {
         self.picture.set_valign(gtk::Align::Center);
         self.picture.set_size_request((w * z).round() as i32, (ht * z).round() as i32);
         self.scrolled.set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
+        self.scrolled.set_kinetic_scrolling(true);
         if let Some(c) = carousel {
             c.set_interactive(false);
         }
@@ -732,6 +846,12 @@ impl Page {
     }
 }
 
+/// A glow `amount` (0 to 1) bright, widening with it.
+fn show_glow(g: &gtk::Box, amount: f64) {
+    g.set_opacity(amount);
+    g.set_width_request((24.0 + 56.0 * amount).round() as i32);
+}
+
 /// The viewer is dark in either style.
 fn dark_style() {
     thread_local!(static DONE: Cell<bool> = const { Cell::new(false) });
@@ -746,7 +866,15 @@ fn dark_style() {
 
 // From libadwaita's dark stylesheet. Colours derived from others are
 // computed at :root, so they are declared again.
-const DARK: &str = "window.gallery {
+const DARK: &str = "window.gallery .edge-glow.start {
+  background: radial-gradient(ellipse 100% 60% at 0% 50%, color-mix(in srgb, var(--accent-bg-color) 35%, transparent), transparent 70%),
+    linear-gradient(to right, color-mix(in srgb, var(--accent-bg-color) 12%, transparent), transparent);
+}
+window.gallery .edge-glow.end {
+  background: radial-gradient(ellipse 100% 60% at 100% 50%, color-mix(in srgb, var(--accent-bg-color) 35%, transparent), transparent 70%),
+    linear-gradient(to left, color-mix(in srgb, var(--accent-bg-color) 12%, transparent), transparent);
+}
+window.gallery {
   --standalone-color-oklab: max(l, 0.85) a b;
   --accent-color: oklab(from var(--accent-bg-color) var(--standalone-color-oklab));
   --destructive-color: oklab(from var(--destructive-bg-color) var(--standalone-color-oklab));

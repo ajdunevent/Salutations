@@ -1,6 +1,6 @@
 [package]
 name = "salutations"
-version = "0.10.2"
+version = "0.10.3"
 description = "A low resource mail client for GNOME Online Accounts"
 license.workspace = true
 edition.workspace = true

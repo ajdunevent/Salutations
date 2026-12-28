@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "salutations"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "futures-channel",
  "glib-build-tools",
@@ -764,7 +764,7 @@ dependencies = [
 
 [[package]]
 name = "salutations-core"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "camel",
  "edataserver",
@@ -779,7 +779,7 @@ dependencies = [
 
 [[package]]
 name = "salutations-daemon"
-version = "0.10.2"
+version = "0.10.3"
 dependencies = [
  "cairo-rs",
  "futures-channel",

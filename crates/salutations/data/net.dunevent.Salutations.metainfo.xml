@@ -78,6 +78,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.10.3" date="2026-12-27">
+      <description>
+        <p>In the image viewer, swiping past the first or last image lights that edge, swipes on a phone no longer go unnoticed while an image fits the window, and the arrow keys no longer leave a focus ring on the Save button.</p>
+      </description>
+    </release>
     <release version="0.10.2" date="2026-12-27">
       <description>
         <p>The image viewer leaves a little room around a fitted image, so it no longer looks cut off by the window. Two or more attachments always show at least two to a row, giving up spacing and icon size before shortening their names, which now keep their extensions.</p>
