@@ -170,7 +170,8 @@ impl Gallery {
         self.next.set_action_name(Some("gallery.next"));
 
         let keys = gtk::ShortcutController::new();
-        keys.set_scope(gtk::ShortcutScope::Managed);
+        // Before the focused button, which takes the arrow keys to move focus.
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         for (trigger, action) in [
             ("Left", "gallery.previous"),
             ("Right", "gallery.next"),
@@ -206,7 +207,13 @@ impl Gallery {
 
         let motion = gtk::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
-        motion.connect_motion(move |c, _, _| {
+        // Hiding the buttons reports motion at the same spot, which showed
+        // them again.
+        let last = Cell::new((f64::NAN, f64::NAN));
+        motion.connect_motion(move |c, x, y| {
+            if last.replace((x, y)) == (x, y) {
+                return;
+            }
             let pointer = c.current_event_device().is_some_and(|d| d.source() != gdk::InputSource::Touchscreen);
             if let (Some(this), true) = (weak.upgrade(), pointer) {
                 this.show_buttons();
@@ -439,7 +446,9 @@ impl Page {
         let weak = Rc::downgrade(self);
         scroll.connect_scroll(move |c, _, dy| {
             let Some(this) = weak.upgrade() else { return glib::Propagation::Proceed };
-            if !c.current_event_state().contains(gdk::ModifierType::CONTROL_MASK) || dy == 0.0 {
+            // A touchpad's two-finger scroll swipes between images.
+            let wheel = c.unit() == gdk::ScrollUnit::Wheel;
+            if !(wheel || c.current_event_state().contains(gdk::ModifierType::CONTROL_MASK)) || dy == 0.0 {
                 return glib::Propagation::Proceed;
             }
             let (x, y) = this.pointer.get();

@@ -70,6 +70,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.10.1" date="2026-12-27">
+      <description>
+        <p>In the image viewer, the arrow keys go to the previous and next image, the previous and next buttons no longer blink, and the mouse wheel zooms without holding Ctrl.</p>
+      </description>
+    </release>
     <release version="0.10.0" date="2026-12-27">
       <description>
         <p>Threads include their messages from your other folders, such as your replies in Sent and drafts in Drafts, dimmed and marked with their folder's icon; drafts are in italics, and so is a thread holding one. Open one to read it where it is, and the message view says which folder that is. Thread titles leave out the "Re:" and "Fwd:" prefixes their messages gathered, in many languages.</p>
