@@ -468,6 +468,8 @@ pub struct Settings {
     pub read_on_response: bool,
     /// Plain-text mail in the monospace font instead of the interface font.
     pub plain_monospace: bool,
+    /// Image attachments are shown after the message's text.
+    pub show_attached_images: bool,
     /// Markdown's formatting marks show everywhere in the composer instead
     /// of around the cursor.
     pub show_markdown_marks: bool,
@@ -553,6 +555,7 @@ impl Default for Settings {
             mark_read_delay: 2,
             read_on_response: false,
             plain_monospace: false,
+            show_attached_images: false,
             show_markdown_marks: false,
             confirm_links: true,
             remove_tracking: true,
@@ -625,6 +628,9 @@ impl Settings {
         s.read_on_response = kf.boolean(READ, "on-response").unwrap_or(false);
         if let Ok(v) = kf.boolean(READ, "plain-monospace") {
             s.plain_monospace = v;
+        }
+        if let Ok(v) = kf.boolean(READ, "show-attached-images") {
+            s.show_attached_images = v;
         }
         if let Ok(v) = kf.boolean(READ, "confirm-links") {
             s.confirm_links = v;
@@ -735,6 +741,7 @@ impl Settings {
         kf.set_integer(READ, "delay", self.mark_read_delay as i32);
         kf.set_boolean(READ, "on-response", self.read_on_response);
         kf.set_boolean(READ, "plain-monospace", self.plain_monospace);
+        kf.set_boolean(READ, "show-attached-images", self.show_attached_images);
         kf.set_boolean(READ, "confirm-links", self.confirm_links);
         kf.set_boolean(READ, "remove-tracking", self.remove_tracking);
         // GKeyFile's list format: items separated by ";", read back with

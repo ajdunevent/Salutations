@@ -12,6 +12,7 @@ use salutations_core::remote;
 use salutations_core::render::{self, Address, Rendered};
 use salutations_core::Settings;
 use salutations_core::crypto;
+use salutations_core::unsubscribe::{self, Method};
 use webkit::prelude::*;
 
 /// How long after a new page is committed the body stays hidden. The new
@@ -46,6 +47,8 @@ struct PageState {
     strip_failed: (bool, bool),
     /// Shows the banner's offer to loosen removal after such a failure.
     on_strip_failed: Option<Rc<dyn Fn()>>,
+    /// The shown message's attachments, whose images the page may show.
+    attachments: Vec<salutations_core::compose::Attachment>,
 }
 
 impl Default for PageState {
@@ -58,6 +61,7 @@ impl Default for PageState {
             page: 0,
             strip_failed: (false, false),
             on_strip_failed: None,
+            attachments: Vec::new(),
         }
     }
 }
@@ -130,6 +134,46 @@ pub fn register_cid_scheme() {
             }
         });
     });
+    // WebKit gets glycin's re-encoded pixels, never the attachment, except
+    // for animations, which would stop.
+    ctx.register_uri_scheme(ATTACHED, |req| {
+        let index = req.path().and_then(|p| p.parse::<usize>().ok());
+        let key = req.web_view().map(|v| page_key(&v));
+        let found = index.zip(key).and_then(|(i, k)| with_page(k, |p| p.attachments.get(i).cloned()));
+        let Some(a) = found else {
+            let mut e = glib::Error::new(gio::IOErrorEnum::NotFound, "No such attachment");
+            req.finish_error(&mut e);
+            return;
+        };
+        let req = req.clone();
+        glib::spawn_future_local(async move {
+            let out = gio::spawn_blocking(move || {
+                let image = crate::glycin::Image::load(&a.data).ok()?;
+                let frame = image.next_frame().ok()?.0;
+                if frame.delay.is_some() {
+                    return Some(Handoff((a.data.clone(), a.mime_type.clone())));
+                }
+                let (w, h) = (frame.texture.width().max(1) as u32, frame.texture.height().max(1) as u32);
+                let tw = w.min(ATTACHED_WIDTH);
+                let target = (tw, (u64::from(h) * u64::from(tw) / u64::from(w)).max(1) as u32);
+                let (bytes, mime) = crate::inline_image::prepare(&frame.texture, &a.data, &a.mime_type, Some(target), true);
+                Some(Handoff((bytes, mime)))
+            })
+            .await
+            .ok()
+            .flatten();
+            match out {
+                Some(Handoff((bytes, mime))) => {
+                    let len = bytes.len() as i64;
+                    req.finish(&gio::MemoryInputStream::from_bytes(&bytes), len, Some(&mime));
+                }
+                None => {
+                    let mut e = glib::Error::new(gio::IOErrorEnum::InvalidData, "Can't show this image");
+                    req.finish_error(&mut e);
+                }
+            }
+        });
+    });
     ctx.register_uri_scheme("cid", |req| {
         let cid = req.path().map(|p| p.to_string()).unwrap_or_default();
         let key = req.web_view().map(|v| page_key(&v));
@@ -166,10 +210,15 @@ pub(crate) fn offline_session() -> webkit::NetworkSession {
     session
 }
 
-const CSP_BLOCKED: &str = "default-src 'none'; img-src cid: data:; style-src 'unsafe-inline'; font-src data:";
+const ATTACHED: &str = "x-salutations-attached";
+/// Opens the image viewer at an attachment, from the page.
+const ATTACHED_OPEN: &str = "x-salutations-open:";
+const ATTACHED_WIDTH: u32 = 1440;
+
+const CSP_BLOCKED: &str = "default-src 'none'; img-src cid: data: x-salutations-attached:; style-src 'unsafe-inline'; font-src data:";
 /// Images, stylesheets, and fonts come only through the remote scheme,
 /// which caches them; nothing loads from the network directly.
-const CSP_ALLOWED: &str = "default-src 'none'; img-src cid: data: x-salutations-remote:; \
+const CSP_ALLOWED: &str = "default-src 'none'; img-src cid: data: x-salutations-remote: x-salutations-attached:; \
      style-src x-salutations-remote: 'unsafe-inline'; font-src x-salutations-remote: data:";
 
 struct Shown {
@@ -186,6 +235,8 @@ struct Shown {
     body: Option<camel::MimePart>,
     attachments: Vec<salutations_core::compose::Attachment>,
     reveal_unsigned: bool,
+    /// The mailing list it came from, when it can be left from here.
+    list: Option<unsubscribe::List>,
 }
 
 impl Drop for Viewer {
@@ -203,6 +254,7 @@ unsafe impl<T> Send for Handoff<T> {}
 type ShownHandler = Rc<dyn Fn(&camel::Folder, &str)>;
 type LinkAction = Box<dyn Fn(&Rc<Viewer>)>;
 type AddressFor = Box<dyn Fn(&camel::Folder) -> Option<String>>;
+type OwnFor = Box<dyn Fn(&camel::Folder) -> Vec<Address>>;
 
 pub struct Viewer {
     pub widget: gtk::Stack,
@@ -229,12 +281,25 @@ pub struct Viewer {
     tiles: crate::tile_grid::TileGrid,
     show_all: gtk::Button,
     save_all: gtk::Button,
+    /// The list's name and Unsubscribe.
+    list_row: gtk::Box,
+    list_name: gtk::Label,
+    list_button: gtk::Button,
+    /// What unsubscribing did; stays until another message opens.
+    list_note: gtk::Grid,
+    list_note_icon: gtk::Image,
+    list_note_text: gtk::Label,
     /// Remote content: blocked, with Show, or allowed, with Remove.
     banner: gtk::Grid,
     banner_text: gtk::Label,
     /// Shown when the provider recorded a DMARC failure.
     verify_banner: gtk::Grid,
     verify_text: gtk::Label,
+    /// Shown when the sender may be imitating another address or domain.
+    imitate_banner: gtk::Grid,
+    imitate_text: gtk::Label,
+    /// The info popover's text: what is disguised, or the name's address.
+    imitate_info: gtk::Label,
     /// Opens the sender verification details; shown when there are any.
     verify_button: gtk::MenuButton,
     show_menu: gtk::MenuButton,
@@ -242,6 +307,8 @@ pub struct Viewer {
     loosen: gtk::Button,
     /// The address of the account a folder belongs to.
     account_address: RefCell<Option<AddressFor>>,
+    /// The account's own addresses, its main one first.
+    own_addresses: RefCell<Option<OwnFor>>,
     actions: gio::SimpleActionGroup,
     web: webkit::WebView,
     shown: RefCell<Option<Shown>>,
@@ -368,6 +435,57 @@ pub(crate) fn short_key(k: &str) -> String {
     tail.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap_or("")).collect::<Vec<_>>().join(" ")
 }
 
+/// An info button whose popover shows the returned label.
+fn info_button() -> (gtk::MenuButton, gtk::Label) {
+    let label = gtk::Label::builder().wrap(true).max_width_chars(32).xalign(0.0).margin_top(6).margin_bottom(6).margin_start(6).margin_end(6).build();
+    let pop = gtk::Popover::builder().child(&label).build();
+    pop.set_halign(gtk::Align::End);
+    let button = gtk::MenuButton::builder()
+        .icon_name("help-about-symbolic")
+        .tooltip_text("Details")
+        .popover(&pop)
+        .css_classes(["flat", "circular"])
+        .build();
+    (button, label)
+}
+
+/// `domain` (after `prefix`, already markup) with its disguised letters in
+/// bold and underlined, and what they pass for; None when none are.
+fn disguise_markup(prefix: &str, domain: &str) -> Option<String> {
+    let (shown, letters) = salutations_core::imitation::disguised_letters(domain);
+    if letters.is_empty() {
+        return None;
+    }
+    let mut out = String::from(prefix);
+    for (i, c) in shown.chars().enumerate() {
+        let e = glib::markup_escape_text(&c.to_string());
+        if letters.iter().any(|(n, _)| *n == i) {
+            out.push_str(&format!("<b><u>{e}</u></b>"));
+        } else {
+            out.push_str(&e);
+        }
+    }
+    let mut like: Vec<String> = Vec::new();
+    for (_, l) in &letters {
+        if !like.contains(l) {
+            like.push(glib::markup_escape_text(l).to_string());
+        }
+    }
+    let list = match &like[..] {
+        [one] => one.clone(),
+        [a, b] => format!("{a} and {b}"),
+        [rest @ .., last] => format!("{}, and {last}", rest.join(", ")),
+        [] => String::new(),
+    };
+    let lead = if letters.len() == 1 { "This letter only looks like" } else { "These letters only look like" };
+    Some(format!("<tt>{out}</tt>\n\n{lead} {list}."))
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
 /// A banner's row: icon, text, buttons. A grid, because a horizontal
 /// GtkBox around a wrapping label asks for more height than it uses.
 fn banner_grid() -> gtk::Grid {
@@ -402,8 +520,11 @@ fn name_links(list: &[Address], first: usize) -> String {
             format!(
                 "<a href=\"{}\" title=\"{}\">{}</a>",
                 first + i,
-                glib::markup_escape_text(&a.email),
-                glib::markup_escape_text(a.display())
+                glib::markup_escape_text(&crate::address_text::plain(&a.email)),
+                match a.name.as_deref().filter(|n| !n.is_empty()) {
+                    Some(n) => glib::markup_escape_text(n).to_string(),
+                    None => crate::address_text::markup(&a.email),
+                }
             )
         })
         .collect::<Vec<_>>()
@@ -458,6 +579,12 @@ impl Viewer {
         let avatar_stack = gtk::Stack::new();
         avatar_stack.add_named(&avatar, Some("avatar"));
         avatar_stack.add_named(&warning, Some("warning"));
+        let imitating = gtk::Image::from_icon_name("dialog-warning-symbolic");
+        imitating.set_pixel_size(24);
+        imitating.set_size_request(48, 48);
+        imitating.set_valign(gtk::Align::Start);
+        imitating.add_css_class("imitating");
+        avatar_stack.add_named(&imitating, Some("imitating"));
         avatar_stack.set_valign(gtk::Align::Start);
         avatar_stack.set_margin_end(4);
         grid.attach(&avatar_stack, 0, 0, 1, 4);
@@ -515,6 +642,22 @@ impl Viewer {
         location_box.append(&location_text);
         header.append(&location_box);
         header.append(&people);
+        let list_name = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        let list_button = gtk::Button::builder().label("Unsubscribe").css_classes(["unsubscribe"]).build();
+        let list_row = gtk::Box::builder().spacing(10).css_classes(["list-row"]).visible(false).build();
+        list_row.append(&gtk::Image::from_icon_name("mail-unread-symbolic"));
+        list_row.append(&list_name);
+        list_row.append(&list_button);
+        header.append(&list_row);
+        let list_note = banner_grid();
+        list_note.add_css_class("list-note");
+        let list_note_icon = gtk::Image::new();
+        add(&list_note, &list_note_icon);
+        let list_note_text = gtk::Label::builder().xalign(0.0).hexpand(true).use_markup(true).build();
+        wrap(&list_note_text);
+        add(&list_note, &list_note_text);
+        list_note.set_visible(false);
+        header.append(&list_note);
         let responses = gtk::Box::new(gtk::Orientation::Vertical, 2);
         responses.set_visible(false);
         header.append(&responses);
@@ -543,6 +686,19 @@ impl Viewer {
         wrap(&verify_text);
         add(&verify_banner, &verify_text);
         verify_banner.set_visible(false);
+
+        let imitate_banner = banner_grid();
+        imitate_banner.add_css_class("crypto-banner");
+        imitate_banner.add_css_class("warning");
+        add(&imitate_banner, &gtk::Image::from_icon_name("dialog-warning-symbolic"));
+        let imitate_text = gtk::Label::new(None);
+        imitate_text.set_hexpand(true);
+        imitate_text.set_xalign(0.0);
+        wrap(&imitate_text);
+        add(&imitate_banner, &imitate_text);
+        let (imitate_more, imitate_info) = info_button();
+        add(&imitate_banner, &imitate_more);
+        imitate_banner.set_visible(false);
 
         let crypto_banner = banner_grid();
         crypto_banner.add_css_class("crypto-banner");
@@ -671,6 +827,7 @@ impl Viewer {
         content.append(&crypto_rev);
         content.append(&unsigned_banner);
         content.append(&verify_banner);
+        content.append(&imitate_banner);
         content.append(&key_rev);
         content.append(&remote_rev);
 
@@ -730,14 +887,24 @@ impl Viewer {
             tiles,
             show_all,
             save_all,
+            list_row,
+            list_name,
+            list_button,
+            list_note,
+            list_note_icon,
+            list_note_text,
             banner,
             banner_text,
             verify_banner,
             verify_text,
+            imitate_banner,
+            imitate_text,
+            imitate_info,
             verify_button,
             show_menu,
             loosen,
             account_address: RefCell::new(None),
+            own_addresses: RefCell::new(None),
             actions: gio::SimpleActionGroup::new(),
             web,
             shown: RefCell::new(None),
@@ -775,6 +942,12 @@ impl Viewer {
         for (which, l) in [&this.from, &this.to, &this.cc].into_iter().enumerate() {
             this.contact_links(l, which);
         }
+        let weak = Rc::downgrade(&this);
+        this.list_button.connect_clicked(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.confirm_unsubscribe();
+            }
+        });
         let weak = Rc::downgrade(&this);
         this.unsigned_toggle.connect_clicked(move |_| {
             let Some(this) = weak.upgrade() else { return };
@@ -815,6 +988,12 @@ impl Viewer {
                 return true;
             }
             decision.ignore();
+            if let Some(i) = uri.strip_prefix(ATTACHED_OPEN).and_then(|i| i.parse::<u32>().ok()) {
+                if let Some(this) = weak.upgrade() {
+                    this.open_attachment(i);
+                }
+                return true;
+            }
             if action.is_user_gesture()
                 && let Some(this) = weak.upgrade()
                 && let Some(link) = this.link_for(&uri)
@@ -1001,6 +1180,7 @@ impl Viewer {
         self.set_responses(&[]);
         self.set_labels(None);
         self.key_banner.set_visible(false);
+        self.list_note.set_visible(false);
         *self.loading.borrow_mut() = Some((folder.clone(), uid.clone()));
         self.widget.set_visible_child_name("loading");
         let this = self.clone();
@@ -1037,6 +1217,7 @@ impl Viewer {
     pub fn show_file(self: &Rc<Self>, msg: camel::MimeMessage, name: String) {
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
+        self.list_note.set_visible(false);
         self.widget.set_visible_child_name("loading");
         let this = self.clone();
         glib::spawn_future_local(async move { this.present(None, name, msg, generation).await });
@@ -1082,6 +1263,18 @@ impl Viewer {
             rendered.verification = None;
         }
         let attachments = render::received_attachments(body.as_ref().unwrap_or(msg.upcast_ref()), &rendered.body_html);
+        // Leaving a list confirms the address to whoever runs it, which
+        // spam must not learn.
+        let list = folder.as_ref().filter(|_| !crate::people::junk_shown()).and_then(|_| {
+            let trusted = !self.untrusted.get()
+                && rendered.verification.as_ref().zip(rendered.from.first()).is_some_and(|(v, a)| v.verified_domain(&a.email).is_some());
+            unsubscribe::parse(
+                msg.header("List-Id").as_deref(),
+                msg.header("List-Unsubscribe").as_deref(),
+                msg.header("List-Unsubscribe-Post").as_deref(),
+                trusted,
+            )
+        });
         // Loading until shown: actions in between apply to it.
         self.loading.borrow_mut().take();
         self.page(|p| {
@@ -1098,6 +1291,7 @@ impl Viewer {
             body,
             attachments,
             reveal_unsigned: false,
+            list,
         });
         self.display();
         let cb = self.on_shown.borrow().clone();
@@ -1120,6 +1314,12 @@ impl Viewer {
             "Part of this message isn't signed, so it's hidden."
         });
         self.unsigned_toggle.set_label(if s.reveal_unsigned { "Hide" } else { "Show" });
+        self.list_row.set_visible(s.list.is_some() && !self.list_note.is_visible());
+        if let Some(l) = &s.list {
+            self.list_name.set_label(l.name.as_deref().unwrap_or("Mailing list"));
+            self.list_name.set_tooltip_text(l.name.as_deref());
+            self.list_button.set_sensitive(true);
+        }
         let sender = r.from.first();
         match sender {
             Some(a) => {
@@ -1147,12 +1347,8 @@ impl Viewer {
         self.show_verification(r, imported);
         let from_text = sender
             .map(|a| match &a.name {
-                Some(n) => format!(
-                    "<a href=\"0\"><b>{}</b>  {}</a>",
-                    glib::markup_escape_text(n),
-                    glib::markup_escape_text(&a.email)
-                ),
-                None => format!("<a href=\"0\"><b>{}</b></a>", glib::markup_escape_text(&a.email)),
+                Some(n) => format!("<a href=\"0\"><b>{}</b>  {}</a>", glib::markup_escape_text(n), crate::address_text::markup(&a.email)),
+                None => format!("<a href=\"0\"><b>{}</b></a>", crate::address_text::markup(&a.email)),
             })
             .unwrap_or_default();
         self.from.set_markup(&from_text);
@@ -1164,15 +1360,17 @@ impl Viewer {
         *self.people.borrow_mut() = people;
         self.cc.set_visible(!r.cc.is_empty());
         self.cc_title.set_visible(!r.cc.is_empty());
-        let date = r
-            .date
-            .and_then(|d| glib::DateTime::from_unix_local(d).ok())
-            .and_then(|d| d.format(&format!("%a, %b %e, %Y, {}", crate::clock::time_format())).ok())
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .unwrap_or_default();
+        let date = r.date.map(crate::clock::date_time).unwrap_or_default();
         self.date.set_text(&date);
         self.compact_subject.set_text(&self.subject.text());
-        self.compact_from.set_text(sender.map(Address::display).unwrap_or_default());
+        self.compact_from.set_markup(
+            &sender
+                .map(|a| match a.name.as_deref().filter(|n| !n.is_empty()) {
+                    Some(n) => glib::markup_escape_text(n).to_string(),
+                    None => crate::address_text::markup(&a.email),
+                })
+                .unwrap_or_default(),
+        );
         self.compact_date.set_text(&date);
         self.set_compact(Settings::get().compact_headers);
         self.important.set_visible(r.important);
@@ -1233,6 +1431,7 @@ impl Viewer {
             p.strip = (strip, address);
             p.page += 1;
             p.strip_failed = (false, false);
+            p.attachments = s.attachments.clone();
         });
         self.loosen.set_visible(false);
         self.show_remote_extra();
@@ -1244,6 +1443,7 @@ impl Viewer {
         let (body, found) = links::rewrite(&links::linkify(&body));
         *self.links.borrow_mut() = found;
         let body = with_print_header(&body, &print_header(r, &date, &s.attachments));
+        let body = if Settings::get().show_attached_images { with_attached_images(&body, &s.attachments) } else { body };
         let doc = format!("<meta http-equiv=\"Content-Security-Policy\" content=\"{csp}\">{style}{body}");
         // Reloads of the same message (remote content allowed, a theme
         // change) keep its body visible.
@@ -1479,6 +1679,10 @@ impl Viewer {
     }
 
     /// Tracking removal looks up the receiving account's address with `f`.
+    pub fn set_own_addresses(&self, f: impl Fn(&camel::Folder) -> Vec<Address> + 'static) {
+        *self.own_addresses.borrow_mut() = Some(Box::new(f));
+    }
+
     pub fn set_account_address(&self, f: impl Fn(&camel::Folder) -> Option<String> + 'static) {
         *self.account_address.borrow_mut() = Some(Box::new(f));
     }
@@ -1538,6 +1742,110 @@ impl Viewer {
         self.display();
     }
 
+    /// Asks before leaving the shown message's list, saying where the
+    /// request goes.
+    fn confirm_unsubscribe(self: &Rc<Self>) {
+        let Some((list, folder, recipients)) = self.shown.borrow().as_ref().and_then(|s| {
+            let r = &s.rendered;
+            Some((s.list.clone()?, s.folder.clone()?, r.to.iter().chain(&r.cc).map(|a| a.email.clone()).collect::<Vec<_>>()))
+        }) else {
+            return;
+        };
+        let own = self.own_addresses.borrow().as_ref().map(|f| f(&folder)).unwrap_or_default();
+        let Some(from) = own.iter().find(|a| recipients.iter().any(|r| r.eq_ignore_ascii_case(&a.email))).or(own.first()).cloned() else {
+            return;
+        };
+        // A list sends each copy to one subscriber, who may use an address
+        // the account does not list.
+        let address = match &recipients[..] {
+            [only] if !own.iter().any(|a| a.email.eq_ignore_ascii_case(only)) => only.clone(),
+            _ => from.email.clone(),
+        };
+        let heading = match &list.name {
+            Some(n) => format!("Unsubscribe from {n}?"),
+            None => "Unsubscribe from this mailing list?".to_string(),
+        };
+        let (body, action) = match &list.method {
+            Method::OneClick(url) => (format!("Salutations will ask {} to stop sending mail to {address}.", unsubscribe::host(url)), "_Unsubscribe"),
+            Method::Mail(m) => (format!("Salutations will send an unsubscribe request to {} from {}.", m.to, from.email), "_Unsubscribe"),
+            Method::Web(url) => (format!("{} unsubscribes on its website, which opens in your browser.", unsubscribe::host(url)), "_Open website"),
+        };
+        let dialog = adw::AlertDialog::builder().heading(heading).body(body).build();
+        dialog.add_response("cancel", "_Cancel");
+        dialog.add_response("go", action);
+        dialog.set_response_appearance("go", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("go"));
+        dialog.set_close_response("cancel");
+        let weak = Rc::downgrade(self);
+        dialog.choose(Some(&self.widget), None::<&gio::Cancellable>, move |response| {
+            if response == "go"
+                && let Some(this) = weak.upgrade()
+            {
+                this.unsubscribe(folder, from, list.method);
+            }
+        });
+    }
+
+    fn unsubscribe(self: &Rc<Self>, folder: camel::Folder, from: Address, method: Method) {
+        if let Method::Web(url) = &method {
+            self.launch(url);
+            return;
+        }
+        let generation = self.generation.get();
+        self.list_button.set_sensitive(false);
+        let this = self.clone();
+        glib::spawn_future_local(async move {
+            let result = match &method {
+                Method::OneClick(url) => unsubscribe::one_click(url).await,
+                Method::Mail(m) => {
+                    let address = from.email.clone();
+                    let out = salutations_core::compose::Outgoing {
+                        from,
+                        to: m.to.clone(),
+                        subject: if m.subject.trim().is_empty() { "unsubscribe".to_string() } else { m.subject.clone() },
+                        body: if m.body.trim().is_empty() { "unsubscribe".to_string() } else { m.body.clone() },
+                        message_id: salutations_core::compose::new_message_id(&address),
+                        ..Default::default()
+                    };
+                    match out.build(false) {
+                        Ok(msg) => crate::remote::transmit(folder.account_uid(), &msg, &address, &m.to).await,
+                        Err(_) => Err(glib::Error::new(gio::IOErrorEnum::InvalidArgument, "the list’s address is not valid")),
+                    }
+                }
+                Method::Web(_) => return,
+            };
+            if this.generation.get() != generation {
+                return;
+            }
+            let (icon, class, text) = match (&result, &method) {
+                (Ok(()), Method::Mail(_)) => (
+                    "object-select-symbolic",
+                    "success",
+                    "<b>Unsubscribe request sent</b>\nIt can take a few days for the mail to stop.".to_string(),
+                ),
+                (Ok(()), _) => (
+                    "object-select-symbolic",
+                    "success",
+                    "<b>Unsubscribed</b>\nMail already on its way may still arrive for a day or two.".to_string(),
+                ),
+                (Err(e), _) => (
+                    "dialog-warning-symbolic",
+                    "warning",
+                    format!("<b>Couldn’t unsubscribe</b>\n{}", glib::markup_escape_text(&capitalized(e.message()))),
+                ),
+            };
+            this.list_note_icon.set_icon_name(Some(icon));
+            for c in ["success", "warning"] {
+                this.list_note.remove_css_class(c);
+            }
+            this.list_note.add_css_class(class);
+            this.list_note_text.set_label(&text);
+            this.list_note.set_visible(true);
+            this.list_row.set_visible(result.is_err());
+            this.list_button.set_sensitive(true);
+        });
+    }
+
     /// Decrypting and verifying use `ctx`.
     pub fn set_gpg(&self, ctx: camel::GpgContext) {
         *self.gpg.borrow_mut() = Some(ctx);
@@ -1584,9 +1892,10 @@ impl Viewer {
         self.key_banner.set_visible(true);
     }
 
-    /// Flags a DMARC failure with a banner and a warning in place of the
-    /// avatar; a pass shows nothing, since a lookalike domain passes for
-    /// itself. The details button lists what the provider checked.
+    /// Flags a DMARC failure, or a sender that may be imitating another,
+    /// with a banner and a warning in place of the avatar; a pass shows
+    /// nothing, since a lookalike domain passes for itself. The details
+    /// button lists what the provider checked.
     fn show_verification(&self, r: &Rendered, imported: bool) {
         let v = r.verification.as_ref();
         let failed = v.is_some_and(|v| v.failed());
@@ -1594,15 +1903,41 @@ impl Viewer {
             .and_then(|v| v.from_domain.clone())
             .or_else(|| r.from.first().and_then(Address::domain))
             .unwrap_or_default();
+        let sender = r.from.first();
+        let imitated = sender.and_then(|a| salutations_core::imitation::imitated_sender(a.name.as_deref().unwrap_or_default(), &a.email));
+        self.imitate_banner.set_visible(imitated.is_some());
+        if let (Some(x), Some(a)) = (&imitated, sender) {
+            self.imitate_text.set_label(&format!("This sender may be imitating {x}"));
+            let named = salutations_core::imitation::spoofed_name(a.name.as_deref().unwrap_or_default(), &a.email);
+            let info = match named {
+                Some(n) => format!(
+                    "The sender's name shows <b>{}</b>, but the message is from <b>{}</b>.",
+                    glib::markup_escape_text(&n),
+                    glib::markup_escape_text(&a.email)
+                ),
+                None => a
+                    .email
+                    .rsplit_once('@')
+                    .and_then(|(l, d)| {
+                        let shown = disguise_markup(&format!("{}@", glib::markup_escape_text(l)), d)?;
+                        let real = format!("{l}@{}", salutations_core::imitation::ascii_domain(d));
+                        Some(format!("{shown}\n\nIts real address is <b>{}</b>.", glib::markup_escape_text(&real)))
+                    })
+                    .unwrap_or_default(),
+            };
+            self.imitate_info.set_markup(&info);
+        }
+        self.avatar_stack.set_visible_child_name(match (failed, &imitated) {
+            (true, _) => "warning",
+            (false, Some(_)) => "imitating",
+            _ => "avatar",
+        });
         if failed {
             let text = format!("This message may not be from {domain}");
             self.verify_text.set_label(&text);
             self.verify_text.set_tooltip_text(Some(&format!(
                 "{text}. It failed the verification that {domain} publishes for its mail."
             )));
-            self.avatar_stack.set_visible_child_name("warning");
-        } else {
-            self.avatar_stack.set_visible_child_name("avatar");
         }
         self.verify_banner.set_visible(failed);
         self.verify_button.set_visible(v.is_some() || imported);
@@ -1672,7 +2007,9 @@ impl Viewer {
         let settings = Settings::get();
         let tracking = links::tracking(&link.href);
         let shown = links::mismatch(link);
-        if shown.is_none() && !settings.confirm_links && link.checked {
+        let host = links::host(&link.href);
+        let imitated = host.as_deref().and_then(salutations_core::imitation::imitated_domain);
+        if shown.is_none() && imitated.is_none() && !settings.confirm_links && link.checked {
             let strip = settings.remove_tracking && !tracking.is_empty();
             self.launch(&if strip { tracking.cleaned() } else { link.href.clone() });
             return;
@@ -1680,25 +2017,37 @@ impl Viewer {
         if LINK_DIALOG.replace(true) {
             return;
         }
-        let (heading, intro) = match &shown {
-            Some(shown) => (
-                "Link doesn’t go where it says",
+        let (heading, intro) = match (&shown, &imitated, &host) {
+            (_, Some(x), Some(_)) => (format!("This link may be imitating {x}"), "Its real address is\n\n".to_string()),
+            (Some(shown), _, _) => (
+                "Link doesn’t go where it says".to_string(),
                 format!("The link text shows <b>{}</b>, but the link opens\n\n", glib::markup_escape_text(shown)),
             ),
-            None if !link.checked => ("Open link?", "This link’s text could not be compared with where it opens.\n\n".to_string()),
-            None => ("Open link?", String::new()),
+            _ if !link.checked => ("Open link?".to_string(), "This link’s text could not be compared with where it opens.\n\n".to_string()),
+            _ => ("Open link?".to_string(), String::new()),
         };
         let body = {
-            let (href, tracking) = (link.href.clone(), tracking.clone());
+            let (href, tracking, real) = (link.href.clone(), tracking.clone(), imitated.is_some());
+            // A disguised host is shown in its real form, which can't pass
+            // for the one it imitates.
+            let shown = move |uri: &str, struck: &[std::ops::Range<usize>]| {
+                if !real {
+                    return uri_markup(uri, struck);
+                }
+                let (uri, delta) = salutations_core::imitation::real_uri(uri);
+                let shift = |n: usize| n.saturating_add_signed(delta);
+                let struck: Vec<_> = struck.iter().map(|r| shift(r.start)..shift(r.end)).collect();
+                uri_markup(&uri, &struck)
+            };
             move |strip: bool| {
                 let address = match (&tracking.redirect, strip) {
                     (Some(host), true) => format!(
                         "{}\n\nSkips the redirect through {}",
-                        uri_markup(&tracking.target, &tracking.removed),
+                        shown(&tracking.target, &tracking.removed),
                         glib::markup_escape_text(host)
                     ),
-                    (None, true) => uri_markup(&tracking.target, &tracking.removed),
-                    (_, false) => uri_markup(&href, &[]),
+                    (None, true) => shown(&tracking.target, &tracking.removed),
+                    (_, false) => shown(&href, &[]),
                 };
                 format!("{intro}{address}")
             }
@@ -1724,11 +2073,22 @@ impl Viewer {
                 d.set_body(&body(c.is_active()));
             }
         });
-        dialog.set_extra_child(Some(&check));
+        let extra = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        if let Some(info) = imitated.as_ref().and(host.as_deref()).and_then(|h| disguise_markup("", h)) {
+            let (button, label) = info_button();
+            label.set_markup(&info);
+            button.set_halign(gtk::Align::Center);
+            if let Some(p) = button.popover() {
+                p.set_halign(gtk::Align::Center);
+            }
+            extra.append(&button);
+        }
+        extra.append(&check);
+        dialog.set_extra_child(Some(&extra));
         dialog.add_response("cancel", "_Cancel");
         dialog.add_response("open", "_Open");
         dialog.set_close_response("cancel");
-        if shown.is_some() {
+        if shown.is_some() || imitated.is_some() {
             dialog.set_response_appearance("open", adw::ResponseAppearance::Destructive);
             dialog.set_default_response(Some("cancel"));
         } else {
@@ -2064,7 +2424,7 @@ fn uri_markup(uri: &str, struck: &[std::ops::Range<usize>]) -> String {
         if run.is_empty() {
             return;
         }
-        let text = glib::markup_escape_text(run);
+        let text = crate::address_text::spaced(run);
         match (b, s) {
             (false, false) => out.push_str(&text),
             (true, false) => out.push_str(&format!("<b>{text}</b>")),
@@ -2214,6 +2574,29 @@ fn print_header(r: &Rendered, date: &str, attachments: &[salutations_core::compo
 /// `doc` with `header` at the start of its body. Placed before the first
 /// `<body>` tag, the block would open the body early and push the
 /// message's head content into it.
+/// `doc` with the image attachments after its text, each opening the
+/// image viewer. SVG stays a tile: it is a document, not a picture.
+fn with_attached_images(doc: &str, attachments: &[salutations_core::compose::Attachment]) -> String {
+    let images: String = attachments
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| crate::gallery::is_image(a) && !a.mime_type.to_ascii_lowercase().contains("svg") && !a.name.to_ascii_lowercase().ends_with(".svg"))
+        .map(|(i, a)| format!("<a href=\"{ATTACHED_OPEN}{i}\"><img src=\"{ATTACHED}:{i}\" alt=\"{}\"></a>", glib::markup_escape_text(&a.name)))
+        .collect();
+    if images.is_empty() {
+        return doc.to_string();
+    }
+    let block = format!(
+        "<style>.salutations-attached{{display:flex;flex-direction:column;gap:12px;margin:16px 0 8px;}}\
+         .salutations-attached img{{display:block;max-width:100%;height:auto;border-radius:6px;}}</style>\
+         <div class=\"salutations-attached\">{images}</div>"
+    );
+    match doc.to_ascii_lowercase().rfind("</body") {
+        Some(i) => format!("{}{block}{}", &doc[..i], &doc[i..]),
+        None => format!("{doc}{block}"),
+    }
+}
+
 fn with_print_header(doc: &str, header: &str) -> String {
     let lower = doc.to_ascii_lowercase();
     let at = lower

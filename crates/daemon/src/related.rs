@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use salutations_core::camel::{self, prelude::*};
 use salutations_core::engine::{self, AccountState};
@@ -11,6 +12,17 @@ use salutations_core::labels::LabelModel;
 use salutations_core::{Role, ipc};
 
 use crate::daemon::{Daemon, Handoff};
+
+/// How many never-synced folders are fetched per check.
+const SPREAD: usize = 3;
+const HOUR: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// A folder's saved message IDs (UID, Message-ID hash, references), with
+/// the marker they were read at.
+pub(crate) struct FolderIds {
+    marker: Option<(i64, i64, i64)>,
+    list: Vec<(String, u64, Box<[u64]>)>,
+}
 
 /// A message from elsewhere: the root UID of the thread it joins, its
 /// folder, the folder's role ("inbox", "sent", "drafts", "archive", or
@@ -51,19 +63,41 @@ impl Daemon {
                 let _ = f.save_summary();
             }
         }
-        let job = Handoff((store, folders, own, replied));
+        let cached: Vec<Option<Arc<FolderIds>>> = {
+            let ids = self.related_ids.borrow();
+            folders.iter().map(|(n, _)| ids.get(&(acct.uid().to_string(), n.clone())).cloned()).collect()
+        };
+        let job = Handoff((store, folders, own, replied, cached));
         let found = gio::spawn_blocking(move || {
-            let Handoff((store, folders, own, replied)) = job;
+            let Handoff((store, folders, own, replied, cached)) = job;
             let mut seen: HashSet<u64> = own.keys().copied().collect();
             let mut out: Vec<Related> = Vec::new();
-            for (name, role) in folders {
-                let _ = camel::store_db::read_messages(&store, &name, |r| {
-                    if r.message_id == 0 || seen.contains(&r.message_id) {
-                        return;
+            let mut fresh = Vec::new();
+            for ((name, role), cached) in folders.into_iter().zip(cached) {
+                // Only a folder whose saved list changed is read again.
+                let marker = camel::store_db::marker(&store, &name);
+                let ids = match cached {
+                    Some(c) if c.marker == marker => c,
+                    _ => {
+                        let mut list = Vec::new();
+                        let _ = camel::store_db::read_ids(&store, &name, |uid, id, refs| {
+                            if id != 0 {
+                                list.push((uid.to_string(), id, refs.into_boxed_slice()));
+                            }
+                        });
+                        let ids = Arc::new(FolderIds { marker, list });
+                        fresh.push((name.clone(), ids.clone()));
+                        ids
                     }
-                    let root = replied.get(&r.message_id).or_else(|| r.references.iter().find_map(|x| own.get(x)));
-                    let Some(root) = root else { return };
-                    seen.insert(r.message_id);
+                };
+                for (uid, id, refs) in &ids.list {
+                    if seen.contains(id) {
+                        continue;
+                    }
+                    let root = replied.get(id).or_else(|| refs.iter().find_map(|x| own.get(x)));
+                    let Some(root) = root else { continue };
+                    let Some(r) = camel::store_db::read_message(&store, &name, uid) else { continue };
+                    seen.insert(*id);
                     out.push((
                         root.clone(),
                         name.clone(),
@@ -82,19 +116,36 @@ impl Daemon {
                             ..Default::default()
                         },
                     ));
-                });
+                }
             }
-            Handoff(out)
+            Handoff((out, fresh))
         })
         .await
         .map_err(|_| glib::Error::new(gio::IOErrorEnum::Failed, "Reading other folders failed"))?;
-        Ok(found.0)
+        let (out, fresh) = found.0;
+        {
+            let extra = self.extra(acct.uid());
+            let mut hits = extra.related_hits.borrow_mut();
+            hits.clear();
+            for (_, folder, _, _) in &out {
+                *hits.entry(folder.clone()).or_default() += 1;
+            }
+        }
+        if self.shown.borrow().folders.iter().any(|(a, _)| a == acct.uid()) {
+            let mut ids = self.related_ids.borrow_mut();
+            for (name, f) in fresh {
+                ids.insert((acct.uid().to_string(), name), f);
+            }
+        }
+        Ok(out)
     }
 
     /// Refreshes the folders that the shown folders' threads look in, so
     /// their saved lists are current: Sent and Drafts after every check,
-    /// the others at most hourly, and not on metered connections or in
-    /// Power Saver. Nothing while no window shows the account.
+    /// and up to [`SPREAD`] of the others, each at most hourly, not on
+    /// metered connections or in Power Saver. Inbox and watched folders are
+    /// refreshed by the check itself. Nothing while no window shows the
+    /// account.
     pub(crate) fn refresh_related_folders(self: &Rc<Self>, acct: &Rc<AccountState>) {
         let shown: Vec<String> =
             self.shown.borrow().folders.iter().filter(|(a, _)| a == acct.uid()).map(|(_, p)| p.clone()).collect();
@@ -102,25 +153,61 @@ impl Daemon {
             return;
         }
         let extra = self.extra(acct.uid());
-        let full = !engine::metered()
-            && !engine::power_saver()
-            && extra.related_full.get().is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3600));
+        let others = !engine::metered() && !engine::power_saver();
+        let all_mail = self.labels(acct.uid()).layout.borrow().store().map(str::to_string);
+        // Checks land a few seconds early or late.
+        let every = match self.engine.refresh_now(acct) {
+            salutations_core::offline::Refresh::Minutes(m) => std::time::Duration::from_secs(u64::from(m) * 60).saturating_sub(std::time::Duration::from_secs(30)),
+            salutations_core::offline::Refresh::Never => HOUR,
+        };
         let (this, acct) = (self.clone(), acct.clone());
         glib::spawn_future_local(async move {
             let Ok(store) = this.engine.store_for(&acct) else { return };
-            let mut names: Vec<String> = Vec::new();
+            let mut always: Vec<String> = Vec::new();
+            let mut due: Vec<(String, String)> = Vec::new();
             for s in &shown {
                 let Ok(list) = this.related_folders(&acct, s).await else { continue };
                 for (f, role) in list {
                     let watched = f.eq_ignore_ascii_case("INBOX") || extra.watches.borrow().contains_key(&f);
-                    if (full || role == "sent" || role == "drafts") && !watched && !shown.contains(&f) && !names.contains(&f) {
-                        names.push(f);
+                    if watched || shown.contains(&f) || always.contains(&f) || due.iter().any(|(n, _)| *n == f) {
+                        continue;
+                    }
+                    if role == "sent" || role == "drafts" {
+                        always.push(f);
+                    } else if others && extra.related_refreshed.borrow().get(&f).is_none_or(|t| t.elapsed() >= every) {
+                        due.push((f, role));
                     }
                 }
             }
-            if full {
-                extra.related_full.set(Some(std::time::Instant::now()));
+            // Archive and All Mail hold most of a thread's older messages,
+            // then come the folders that added to threads last time; those
+            // never refreshed go before those refreshed longest ago.
+            let rank = |(f, role): &(String, String)| {
+                let tier = if role == "archive" || all_mail.as_deref() == Some(f.as_str()) {
+                    0
+                } else if extra.related_hits.borrow().get(f).is_some_and(|n| *n > 0) {
+                    1
+                } else {
+                    2
+                };
+                let age = extra.related_refreshed.borrow().get(f).map(|t| std::cmp::Reverse(t.elapsed()));
+                (tier, age.is_some(), age)
+            };
+            due.sort_by_key(|d| rank(d));
+            // Camel skips the fetch for an unchanged synced folder after
+            // one STATUS; a folder never synced fetches every header.
+            let mut new = 0;
+            due.retain(|(f, _)| {
+                if camel::store_db::marker(&store, f).is_some() {
+                    return true;
+                }
+                new += 1;
+                new <= SPREAD
+            });
+            for (f, _) in &due {
+                extra.related_refreshed.borrow_mut().insert(f.clone(), std::time::Instant::now());
             }
+            let names: Vec<String> = always.into_iter().chain(due.into_iter().map(|(f, _)| f)).collect();
             for name in names {
                 if let Ok(f) = this.engine.session.folder_future(&store, &name).await
                     && f.refresh_info_future(glib::ffi::G_PRIORITY_LOW).await.is_ok()
@@ -144,6 +231,13 @@ impl Daemon {
             {
                 let _ = f.refresh_info_future(glib::ffi::G_PRIORITY_DEFAULT).await;
             }
+            // A draft is saved as often as every 30 s while typing, so
+            // changes within 2 s are told as one.
+            if !this.related_pending.borrow_mut().insert(acct.uid().to_string()) {
+                return;
+            }
+            glib::timeout_future(std::time::Duration::from_secs(2)).await;
+            this.related_pending.borrow_mut().remove(acct.uid());
             this.emit("related", acct.uid().to_variant());
         });
     }

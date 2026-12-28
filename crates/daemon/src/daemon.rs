@@ -3,7 +3,7 @@
 //! makes through it.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::os::fd::{BorrowedFd, OwnedFd};
 use std::rc::Rc;
 
@@ -50,9 +50,11 @@ pub(crate) struct AccountExtra {
     pub unread: Cell<Option<i64>>,
     pub sending: Cell<bool>,
     pub sending_uid: RefCell<Option<String>>,
-    /// When the folders other than Sent and Drafts that shown threads look
-    /// in were last refreshed.
-    pub related_full: Cell<Option<std::time::Instant>>,
+    /// When each folder other than Sent and Drafts that shown threads look
+    /// in was last refreshed for them.
+    pub related_refreshed: RefCell<HashMap<String, std::time::Instant>>,
+    /// How many messages each folder last added to shown threads.
+    pub related_hits: RefCell<HashMap<String, usize>>,
 }
 
 /// What the window says it shows, so mail arriving there does not notify.
@@ -76,6 +78,11 @@ pub struct Daemon {
     pub(crate) gpg: camel::GpgContext,
     pub(crate) extra: RefCell<HashMap<String, Rc<AccountExtra>>>,
     pub(crate) shown: RefCell<Shown>,
+    /// For `related`: each searched folder's message IDs, by account and
+    /// folder, while a window shows the account.
+    pub(crate) related_ids: RefCell<HashMap<(String, String), std::sync::Arc<crate::related::FolderIds>>>,
+    /// Accounts whose window is told about filed mail shortly.
+    pub(crate) related_pending: RefCell<HashSet<String>>,
     /// The window process and its connection, once it has said hello.
     window: RefCell<Option<gio::Subprocess>>,
     conn: RefCell<Option<gio::DBusConnection>>,
@@ -103,6 +110,8 @@ impl Daemon {
             people,
             extra: RefCell::new(HashMap::new()),
             shown: RefCell::new(Shown::default()),
+            related_ids: RefCell::new(HashMap::new()),
+            related_pending: RefCell::new(HashSet::new()),
             window: RefCell::new(None),
             conn: RefCell::new(None),
             ready: Cell::new(false),
@@ -395,6 +404,7 @@ impl Daemon {
         }
         self.engine.set_open(Vec::new());
         *self.shown.borrow_mut() = Shown::default();
+        self.related_ids.borrow_mut().clear();
         self.pending.borrow_mut().clear();
         if self.quitting.get() || !Settings::get().run_in_background {
             self.quit();
@@ -751,6 +761,8 @@ impl Daemon {
                 let mut added: Vec<String> = folders.iter().map(|(a, _)| a.clone()).filter(|a| !before.contains(a)).collect();
                 added.dedup();
                 *self.shown.borrow_mut() = Shown { active, folders };
+                let accounts: HashSet<String> = self.shown.borrow().folders.iter().map(|(a, _)| a.clone()).collect();
+                self.related_ids.borrow_mut().retain(|(a, _), _| accounts.contains(a));
                 for uid in added {
                     if let Some(a) = self.engine.account(&uid) {
                         self.refresh_related_folders(&a);

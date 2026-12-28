@@ -312,6 +312,11 @@ pub fn show(
         .title("Use monospace font for plain-text messages")
         .active(settings.plain_monospace)
         .build();
+    let attached = adw::SwitchRow::builder()
+        .title("Preview attachments below message contents")
+        .subtitle("Applies to images only")
+        .active(settings.show_attached_images)
+        .build();
     let marks = adw::SwitchRow::builder()
         .title("Show all Markdown formatting marks")
         .subtitle("Otherwise they show only where the cursor is")
@@ -349,6 +354,7 @@ pub fn show(
     group.add(&read_delete);
     group.add(&read_junk);
     group.add(&mono);
+    group.add(&attached);
     group.add(&confirm);
     group.add(&strip);
     group.add(&remote_allowed_row());
@@ -537,6 +543,11 @@ pub fn show(
     mono.connect_active_notify(move |row| {
         let on = row.is_active();
         s(&|st: &mut Settings| st.plain_monospace = on);
+    });
+    let s = save.clone();
+    attached.connect_active_notify(move |row| {
+        let on = row.is_active();
+        s(&|st: &mut Settings| st.show_attached_images = on);
     });
     confirm.connect_active_notify(move |row| {
         let on = row.is_active();

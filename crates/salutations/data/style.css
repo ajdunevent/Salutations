@@ -38,8 +38,19 @@ listview.selection-mode .message-row .row-check { opacity: 1; }
   font-weight: bold;
 }
 image.verify-failed { color: var(--error-fg-color); background: var(--error-bg-color); border-radius: 9999px; }
+image.imitating { color: var(--warning-fg-color); background: var(--warning-bg-color); border-radius: 9999px; }
 /* Kept to the height of the From line it sits on. */
 .verify-button > button { min-height: 0; min-width: 0; padding: 0 4px; }
+.list-row {
+  padding: 4px 4px 4px 12px;
+  border-radius: 12px;
+  background: alpha(currentColor, 0.05);
+}
+.list-row > label { opacity: 0.8; }
+.list-row > button.unsubscribe { padding: 2px 12px; min-height: 28px; border-radius: 9999px; }
+.list-note { padding: 8px 12px; border-radius: 12px; }
+.list-note.success { color: var(--success-color); background: alpha(var(--success-bg-color), 0.12); }
+.list-note.warning { color: var(--warning-color); background: alpha(var(--warning-bg-color), 0.12); }
 .remote-banner {
   padding: 6px 12px 6px 18px;
   background: alpha(currentColor, 0.06);
@@ -182,7 +193,29 @@ entry.compose-entry:focus-within { outline-color: transparent; }
 menubutton.pill-more > button { padding: 2px 8px; min-height: 0; border-radius: 9999px; }
 .label-bar { padding: 6px; }
 .message-row.away > box { opacity: 0.6; }
-.message-row.away .row-avatar,
-listview.selection-mode .message-row.away .row-avatar { opacity: 0.5; }
-listview.selection-mode .message-row.away .row-check { opacity: 0; }
+.message-row.away .row-avatar { opacity: 0.5; }
+/* Can't be checked: the empty check's ring with a slash, over an avatar
+   faded like the others. */
+listview.selection-mode .message-row.away .row-avatar { opacity: 0.08; }
+listview.selection-mode .message-row.away .row-check check {
+  background-color: transparent;
+  background-image: linear-gradient(45deg, transparent calc(50% - 1px), color-mix(in srgb, currentColor 45%, transparent) calc(50% - 1px), color-mix(in srgb, currentColor 45%, transparent) calc(50% + 1px), transparent calc(50% + 1px));
+  /* Its corners reach just inside the ring, so the two never overlap. */
+  background-size: 61% 61%;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+listview.selection-mode .message-row.away > box { opacity: 0.3; }
 .message-row.draft .sender, .message-row.draft .subject, .message-row.draft .preview { font-style: italic; }
+
+/* The search entry, its "+" menu, and its pills share one frame. */
+.search-field { border-radius: 6px; background: alpha(currentColor, 0.1); }
+.search-field:focus-within { outline: 2px solid alpha(var(--accent-color), 0.5); outline-offset: -2px; }
+.search-field > box > entry { background: none; outline: none; box-shadow: none; }
+.search-field > box > menubutton > button { min-height: 28px; min-width: 28px; margin: 3px; }
+.search-field.with-pills { padding-bottom: 6px; }
+.search-pills { margin: 0 6px; }
+.search-pill { border-radius: 9999px; background: alpha(var(--accent-bg-color), 0.18); color: var(--accent-color); }
+.search-pill > button { min-height: 24px; padding: 0 4px 0 10px; font-weight: bold; }
+.search-pill > button.circular { min-width: 24px; padding: 0; margin-right: 2px; }
+popover > contents > list.suggestions { background: none; }

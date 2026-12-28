@@ -41,6 +41,12 @@ for an account in Settings and it shows up, folders and all.
 - **Forged senders are flagged** when your provider's checks (DMARC)
   show a message did not come from the domain it claims. Verified
   senders can show their brand logo (BIMI).
+- **Look-alike addresses are called out.** A sender whose name shows
+  someone else's address, or whose domain uses letters that only look
+  like familiar ones, is marked as possibly imitating another, and links
+  to such sites always ask first, showing their address in
+  ASCII-compatible encoding (Punycode). Addresses are also drawn so
+  pairs like rn and m are easier to tell apart.
 - **OpenPGP signing and encryption** use your own GnuPG keys. Missing
   keys for recipients can be looked up, and keys that trusted senders
   include are offered for import.
@@ -65,7 +71,11 @@ for an account in Settings and it shows up, folders and all.
 - Selection mode for working through many messages, with quick
   selection of all read, unread, starred, or unstarred messages.
 - Search a folder, an account, or every account, including message
-  bodies on the server.
+  bodies on the server. Narrow it with `from:`, `to:`, `subject:`,
+  `is:`, `has:attachment`, `before:`, and `after:`.
+- Unsubscribe from mailing lists right from the message: Salutations
+  sends the list's own one-click request or unsubscribe email for you,
+  and says when it's done.
 - Full or compact message headers, folded quotes, printing, and saving
   messages as files.
 - Attached photos open in a built-in viewer: swipe or use the arrow keys

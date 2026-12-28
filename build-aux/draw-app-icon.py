@@ -13,7 +13,7 @@ def shade(hexc, f):
 BLUE = ('#cfe1f5', '#83b6ec', '#337fdc')
 GREEN = ('#cef8d8', '#8de6b1', '#29ae74')
 
-W, H, R, T = 104, 64, 12, 7   # envelope size, corner radius, thickness
+W, H, R, T = 104, 64, 12, 4   # envelope size, corner radius, thickness
 
 def envelope(i, x, y, col, lines=True):
     fg, top, bottom = col
@@ -49,9 +49,10 @@ def icon(name, places, colors):
 
 VIOLET = ('#d5d2f5', '#9e91e8', '#7a59ca')
 X = (128 - W) / 2
-OFF = 20
+OFF = 18
 # Each envelope sits SHIFT further left than the one in front of it; the
 # stack as a whole stays centred.
 SHIFT = 6
-top = (128 - (H + 2 * OFF + T)) / 2
+# The bottom sits on the HIG template's baseline.
+top = 128 - 10 - (H + 2 * OFF + T)
 icon(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'crates', 'salutations', 'data', 'icons', 'scalable', 'apps', 'net.dunevent.Salutations.svg'), [(X + SHIFT, top), (X, top + OFF), (X - SHIFT, top + 2 * OFF)], [GREEN, BLUE, VIOLET])

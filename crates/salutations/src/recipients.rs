@@ -283,14 +283,21 @@ impl RecipientField {
             pill.add_css_class("selected");
         }
         let (label, tooltip) = match item {
-            Item::Good(a) => (a.name.clone().unwrap_or_else(|| a.email.clone()), compose::format_address(a)),
+            Item::Good(a) => (
+                match &a.name {
+                    Some(n) => glib::markup_escape_text(n).to_string(),
+                    None => crate::address_text::markup(&a.email),
+                },
+                compose::format_address(a),
+            ),
             Item::Bad(t) => {
                 pill.add_css_class("error");
-                (t.clone(), format!("Not a valid address: {t}"))
+                (glib::markup_escape_text(t).to_string(), format!("Not a valid address: {t}"))
             }
         };
         let l = gtk::Label::builder()
             .label(&label)
+            .use_markup(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
             .max_width_chars(28)
             .tooltip_text(&tooltip)

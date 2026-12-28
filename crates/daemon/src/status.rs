@@ -92,10 +92,7 @@ impl Daemon {
         }
         let unread: i64 = accounts.iter().map(|a| self.extra(a.uid()).unread.get().unwrap_or(0)).sum();
         let unread = if unread == 0 { "No unread mail".to_string() } else { format!("{unread} unread") };
-        let at = self.status.checked.get().and_then(|t| glib::DateTime::from_unix_local(t).ok()).and_then(|d| {
-            let f = if self.status.twelve_hour.get() { "%l:%M %p" } else { "%H:%M" };
-            d.format(f).ok().map(|s| s.trim().to_string())
-        });
+        let at = self.status.checked.get().map(|t| salutations_core::dates::time(t, self.status.twelve_hour.get()));
         match at {
             Some(at) => format!("{unread} · checked at {at}"),
             None => unread,

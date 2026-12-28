@@ -986,7 +986,7 @@ impl Window {
             if bar.is_search_mode() {
                 this.search.entry.grab_focus();
             } else {
-                this.search.entry.set_text("");
+                this.search.reset();
                 this.run_search(String::new(), search::Scope::Folder);
             }
         });
@@ -1248,6 +1248,11 @@ impl Window {
             }
         });
         win.add_action(&clear);
+        let weak = Rc::downgrade(self);
+        self.viewer.set_own_addresses(move |folder| {
+            let Some(this) = weak.upgrade() else { return Vec::new() };
+            this.account_of(folder).map(|c| std::iter::once(c.account.sender()).chain(c.account.aliases()).collect()).unwrap_or_default()
+        });
         let weak = Rc::downgrade(self);
         self.viewer.set_account_address(move |folder| {
             let this = weak.upgrade()?;
@@ -2613,8 +2618,9 @@ impl Window {
             .collect();
         let cancel = gio::Cancellable::new();
         *self.search_cancel.borrow_mut() = Some(cancel.clone());
-        let header = search_expression(&query, false);
-        let body = search_expression(&query, true);
+        let parsed = salutations_core::search_query::Query::parse(&query);
+        let header = parsed.summary_expression();
+        let body = parsed.body_expression();
         let this = self.clone();
         glib::spawn_future_local(async move {
             let current = |this: &Rc<Window>| this.search_gen.get() == generation && !cancel.is_cancelled();
@@ -2668,7 +2674,9 @@ impl Window {
                         let uids = gio::spawn_blocking(move || {
                             let _ = f.refresh_info_sync(Some(&c));
                             let mut uids = f.search_sync(&h, Some(&c)).unwrap_or_default();
-                            uids.extend(f.search_sync(&e, Some(&c)).unwrap_or_default());
+                            if let Some(e) = e {
+                                uids.extend(f.search_sync(&e, Some(&c)).unwrap_or_default());
+                            }
                             uids
                         })
                         .await
@@ -3588,21 +3596,6 @@ fn message_key(folder: &camel::Folder, uid: &str) -> Option<MessageKey> {
         info.date_sent(),
         info.from().map(|s| s.to_string()).unwrap_or_default(),
     ))
-}
-
-/// A Camel search over From, To, Cc and Subject in the summary, or over
-/// the body (`body`), which IMAPX sends to the server when online.
-fn search_expression(query: &str, body: bool) -> String {
-    let q = query.replace('\\', "\\\\").replace('"', "\\\"");
-    if body {
-        format!("(match-all (body-contains \"{q}\"))")
-    } else {
-        let any: Vec<String> = ["from", "to", "cc", "subject"]
-            .iter()
-            .map(|h| format!("(header-contains \"{h}\" \"{q}\")"))
-            .collect();
-        format!("(match-all (or {}))", any.join(" "))
-    }
 }
 
 /// Whether `folder` is its account's Trash or Junk.

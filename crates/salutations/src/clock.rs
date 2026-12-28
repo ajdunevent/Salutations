@@ -79,16 +79,18 @@ pub fn init() {
     });
 }
 
-/// A time of day in the user's clock format.
-pub fn time_format() -> &'static str {
-    if use_24h() { "%H:%M" } else { "%l:%M %p" }
+/// A time of day in the user's clock and regional formats.
+pub fn time(ts: i64) -> String {
+    salutations_core::dates::time(ts, !use_24h())
 }
 
-/// A date such as "Dec 8, 2026".
+/// A date and time such as "Mon, Dec 8, 2026, 9:12 AM", as the region
+/// lays them out.
+pub fn date_time(ts: i64) -> String {
+    salutations_core::dates::format(ts, if use_24h() { "EEEyMMMdHm" } else { "EEEyMMMdhm" })
+}
+
+/// A date such as "Dec 8, 2026", as the region lays it out.
 pub fn day(ts: i64) -> String {
-    glib::DateTime::from_unix_local(ts)
-        .and_then(|d| d.format("%b %e, %Y"))
-        // %e pads single digits with a space.
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_default()
+    salutations_core::dates::format(ts, "yMMMd")
 }

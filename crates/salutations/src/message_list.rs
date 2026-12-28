@@ -2174,22 +2174,19 @@ pub fn format_date(ts: i64) -> String {
     let days = |d: &glib::DateTime| d.ymd();
     let (y, m, d) = days(&dt);
     let (ny, nm, nd) = days(&now);
-    let fmt = if (y, m, d) == (ny, nm, nd) {
-        crate::clock::time_format()
+    let skeleton = if (y, m, d) == (ny, nm, nd) {
+        return crate::clock::time(ts);
     } else if now.difference(&dt).as_seconds() < 7 * 86_400 {
         if now.add_days(-1).ok().map(|yd| days(&yd)) == Some((y, m, d)) {
-            return "Yesterday".into();
+            return salutations_core::dates::yesterday();
         }
-        "%a"
+        "EEE"
     } else if y == ny {
-        "%b %e"
+        "MMMd"
     } else {
-        "%b %e, %Y"
+        "yMMMd"
     };
-    // %e and %l pad single digits with a space.
-    dt.format(fmt)
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_default()
+    salutations_core::dates::format(ts, skeleton)
 }
 
 impl MessageList {
@@ -2290,6 +2287,21 @@ fn stack_people(d: &RowData) -> (Vec<(Person, Option<String>)>, bool) {
 /// Avatars for a summary row: newest on top, older ones peeking out below,
 /// the user last. When some are left out, the layers under the top one
 /// fade.
+/// What a sender may be imitating, for the warning in its avatar's place.
+fn imitating(name: &str, email: &str) -> Option<String> {
+    salutations_core::imitation::imitated_sender(name, email)
+}
+
+fn warning_avatar(size: i32, imitated: &str) -> gtk::Widget {
+    let w = gtk::Image::from_icon_name("dialog-warning-symbolic");
+    w.set_pixel_size(size / 2);
+    w.set_size_request(size, size);
+    w.set_valign(gtk::Align::Start);
+    w.add_css_class("imitating");
+    w.set_tooltip_text(Some(&format!("This sender may be imitating {imitated}")));
+    w.upcast()
+}
+
 pub fn avatar_stack(d: &RowData) -> gtk::Widget {
     let (people, fade) = stack_people(d);
     let count = people.len();
@@ -2343,11 +2355,17 @@ pub fn row_widget(row: &MessageObject) -> gtk::Widget {
         RowKind::Child => {
             outer.add_css_class("child");
             let p = &d.participants[0];
-            crate::people::avatar_verified(32, &p.name, &p.email, d.verified.clone().flatten().as_deref()).upcast()
+            match imitating(&p.name, &p.email) {
+                Some(w) => warning_avatar(32, &w),
+                None => crate::people::avatar_verified(32, &p.name, &p.email, d.verified.clone().flatten().as_deref()).upcast(),
+            }
         }
         RowKind::Single => {
             let p = &d.participants[0];
-            crate::people::avatar_verified(40, &p.name, &p.email, d.verified.clone().flatten().as_deref()).upcast()
+            match imitating(&p.name, &p.email) {
+                Some(w) => warning_avatar(40, &w),
+                None => crate::people::avatar_verified(40, &p.name, &p.email, d.verified.clone().flatten().as_deref()).upcast(),
+            }
         }
     };
     avatar.add_css_class("row-avatar");

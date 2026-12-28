@@ -1,3 +1,4 @@
+mod address_text;
 mod background;
 mod bionic_tls;
 mod clock;

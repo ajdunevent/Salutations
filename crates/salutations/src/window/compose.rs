@@ -69,11 +69,9 @@ pub(super) fn group_fingerprint(fpr: &str) -> String {
 }
 
 pub(super) fn date_text(date: Option<i64>) -> String {
-    date.and_then(|d| glib::DateTime::from_unix_local(d).ok())
-        .and_then(|d| d.format(&format!("%a, %b %e, %Y, {}", crate::clock::time_format())).ok())
-        // The clock format pads hours with a figure space for alignment.
-        .map(|s| s.replace('\u{2007}', "").split_whitespace().collect::<Vec<_>>().join(" "))
-        .unwrap_or_default()
+    // ICU puts narrow no-break spaces before AM and PM, which some mail
+    // clients draw as boxes.
+    date.map(|d| crate::clock::date_time(d).replace('\u{202f}', " ")).unwrap_or_default()
 }
 
 /// Flags a reply's original Answered, a forward's `$Forwarded`, and with

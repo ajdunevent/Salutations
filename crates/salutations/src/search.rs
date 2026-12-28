@@ -9,6 +9,8 @@ use adw::prelude::*;
 use gtk::{gio, glib};
 use crate::mail::camel;
 
+use salutations_core::search_query::{self, State, Term};
+
 use crate::message_list::{hit_row, row_widget, set_unread_class};
 use crate::message_object::MessageObject;
 
@@ -25,6 +27,17 @@ type OpenHandler = Rc<dyn Fn(camel::Folder, String)>;
 pub struct Search {
     pub bar: gtk::SearchBar,
     pub entry: gtk::SearchEntry,
+    /// The entry, the "+" menu, and the pills, framed as one field.
+    field: gtk::Box,
+    pills: adw::WrapBox,
+    terms: RefCell<Vec<Term>>,
+    /// Operators that fit the word being typed.
+    suggest: gtk::Popover,
+    suggest_list: gtk::ListBox,
+    /// Set while the entry's text is changed here.
+    rewriting: Cell<bool>,
+    /// For the pills' buttons.
+    me: RefCell<std::rc::Weak<Search>>,
     scope: adw::ToggleGroup,
     pub results: gtk::ScrolledWindow,
     store: gio::ListStore,
@@ -71,8 +84,46 @@ impl Search {
         let short = group(["Folder", "Account", "All"]);
         scope.bind_property("active-name", &short, "active-name").bidirectional().sync_create().build();
         let scopes = crate::fit_stack::FitStack::new(vec![scope.clone().upcast(), short.clone().upcast()]);
+        let menu = gio::Menu::new();
+        for (label, target) in [("from:", "from:"), ("to:", "to:"), ("subject:", "subject:")] {
+            menu.append(Some(label), Some(&format!("search.insert::{target}")));
+        }
+        let states = gio::Menu::new();
+        for st in State::ALL {
+            states.append(Some(st.key()), Some(&format!("search.add::is:{}", st.key())));
+        }
+        menu.append_submenu(Some("is:"), &states);
+        menu.append(Some("has:attachment"), Some("search.add::has:attachment"));
+        menu.append(Some("before:"), Some("search.date::before"));
+        menu.append(Some("after:"), Some("search.date::after"));
+        let add = gtk::MenuButton::builder()
+            .icon_name("list-add-symbolic")
+            .tooltip_text("Add a search condition")
+            .popover(&gtk::PopoverMenu::builder().menu_model(&menu).halign(gtk::Align::End).build())
+            .valign(gtk::Align::Center)
+            .css_classes(["flat", "circular"])
+            .build();
+        let top = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        top.append(&entry);
+        top.append(&add);
+        let pills = adw::WrapBox::builder().child_spacing(6).line_spacing(6).visible(false).build();
+        pills.add_css_class("search-pills");
+        let field = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        field.add_css_class("search-field");
+        field.append(&top);
+        field.append(&pills);
+        let suggest_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Browse).css_classes(["suggestions"]).build();
+        let suggest = gtk::Popover::builder()
+            .child(&suggest_list)
+            .autohide(false)
+            .has_arrow(false)
+            .can_focus(false)
+            .position(gtk::PositionType::Bottom)
+            .halign(gtk::Align::Start)
+            .build();
+        suggest.set_parent(&field);
         let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
-        column.append(&entry);
+        column.append(&field);
         column.append(&scopes);
         let clamp = adw::Clamp::builder().maximum_size(520).child(&column).build();
         let bar = gtk::SearchBar::builder().child(&clamp).show_close_button(false).build();
@@ -138,6 +189,13 @@ impl Search {
         let this = Rc::new(Self {
             bar,
             entry,
+            field,
+            pills,
+            terms: RefCell::new(Vec::new()),
+            suggest,
+            suggest_list,
+            rewriting: Cell::new(false),
+            me: RefCell::new(std::rc::Weak::new()),
             scope,
             results,
             store,
@@ -153,10 +211,52 @@ impl Search {
         });
         let weak = Rc::downgrade(&this);
         this.entry.connect_search_changed(move |_| {
-            if let Some(this) = weak.upgrade() {
+            if let Some(this) = weak.upgrade()
+                && !this.rewriting.get()
+            {
                 this.emit_query();
             }
         });
+        let weak = Rc::downgrade(&this);
+        this.entry.connect_changed(move |_| {
+            if let Some(this) = weak.upgrade()
+                && !this.rewriting.get()
+            {
+                this.take_terms(false);
+                this.update_suggestions();
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        this.entry.connect_activate(move |_| {
+            if let Some(this) = weak.upgrade() {
+                if this.suggest.is_visible() && this.accept_suggestion() {
+                    return;
+                }
+                this.take_terms(true);
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        this.entry.connect_stop_search(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.suggest.popdown();
+            }
+        });
+        let keys = gtk::EventControllerKey::new();
+        keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+        let weak = Rc::downgrade(&this);
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let Some(this) = weak.upgrade() else { return glib::Propagation::Proceed };
+            this.key(key)
+        });
+        this.entry.add_controller(keys);
+        let weak = Rc::downgrade(&this);
+        this.suggest_list.connect_row_activated(move |_, row| {
+            if let Some(this) = weak.upgrade() {
+                this.suggest_list.select_row(Some(row));
+                this.accept_suggestion();
+            }
+        });
+        this.install_actions(&add);
         let weak = Rc::downgrade(&this);
         this.scope.connect_active_name_notify(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -189,8 +289,284 @@ impl Search {
         this
     }
 
+    /// The pills' operators, then the typed text.
     pub fn query(&self) -> String {
-        self.entry.text().trim().to_string()
+        let mut words: Vec<String> = self.terms.borrow().iter().map(Term::text).collect();
+        let text = self.entry.text().trim().to_string();
+        if !text.is_empty() {
+            words.push(text);
+        }
+        words.join(" ")
+    }
+
+    /// Empties the text and removes the pills.
+    pub fn reset(&self) {
+        self.rewriting.set(true);
+        self.entry.set_text("");
+        self.rewriting.set(false);
+        self.terms.borrow_mut().clear();
+        self.show_pills();
+        self.suggest.popdown();
+    }
+
+    /// Turns finished operators in the text into pills: every word but
+    /// the one being typed, or all of them with `all`.
+    fn take_terms(&self, all: bool) {
+        let text = self.entry.text().to_string();
+        let mut words = search_query::words(&text);
+        let open = !all && !text.ends_with(char::is_whitespace);
+        let last = if open { words.pop() } else { None };
+        let mut taken = false;
+        words.retain(|w| match Term::parse(w) {
+            Some(t) => {
+                let mut terms = self.terms.borrow_mut();
+                if !terms.contains(&t) {
+                    terms.push(t);
+                }
+                taken = true;
+                false
+            }
+            None => true,
+        });
+        if !taken {
+            return;
+        }
+        let mut rest = words.join(" ");
+        match last {
+            Some(l) => {
+                if !rest.is_empty() {
+                    rest.push(' ');
+                }
+                rest.push_str(&l);
+            }
+            None if !rest.is_empty() => rest.push(' '),
+            None => {}
+        }
+        self.set_text(&rest);
+        self.show_pills();
+        self.emit_query();
+    }
+
+    fn set_text(&self, text: &str) {
+        self.rewriting.set(true);
+        self.entry.set_text(text);
+        self.entry.set_position(-1);
+        self.rewriting.set(false);
+    }
+
+    fn add_term(&self, t: Term) {
+        {
+            let mut terms = self.terms.borrow_mut();
+            if terms.contains(&t) {
+                return;
+            }
+            terms.push(t);
+        }
+        self.show_pills();
+        self.emit_query();
+    }
+
+    fn show_pills(&self) {
+        while let Some(c) = self.pills.first_child() {
+            self.pills.remove(&c);
+        }
+        let terms = self.terms.borrow().clone();
+        for (i, t) in terms.iter().enumerate() {
+            let label = gtk::Button::builder().label(t.label()).tooltip_text("Edit").css_classes(["flat"]).build();
+            let close = gtk::Button::builder()
+                .icon_name("window-close-symbolic")
+                .tooltip_text("Remove")
+                .css_classes(["flat", "circular"])
+                .build();
+            let pill = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+            pill.add_css_class("search-pill");
+            pill.append(&label);
+            pill.append(&close);
+            let (entry, me) = (self.entry.clone(), self.me());
+            label.connect_clicked(move |_| {
+                let Some(this) = me.upgrade() else { return };
+                let t = this.remove_term(i);
+                let text = this.entry.text().trim().to_string();
+                let mut next = t.map(|t| t.text()).unwrap_or_default();
+                // Values are edited at the end, where the cursor goes.
+                if !text.is_empty() {
+                    next = format!("{text} {next}");
+                }
+                this.set_text(&next);
+                entry.grab_focus();
+                entry.set_position(-1);
+                this.emit_query();
+            });
+            let me = self.me();
+            close.connect_clicked(move |_| {
+                if let Some(this) = me.upgrade() {
+                    this.remove_term(i);
+                    this.emit_query();
+                }
+            });
+            self.pills.append(&pill);
+        }
+        self.pills.set_visible(!terms.is_empty());
+        self.field.set_css_classes(if terms.is_empty() { &["search-field"] } else { &["search-field", "with-pills"] });
+    }
+
+    fn remove_term(&self, i: usize) -> Option<Term> {
+        let t = {
+            let mut terms = self.terms.borrow_mut();
+            (i < terms.len()).then(|| terms.remove(i))
+        };
+        self.show_pills();
+        t
+    }
+
+    fn me(&self) -> std::rc::Weak<Self> {
+        self.me.borrow().clone()
+    }
+
+    /// The word at the end of the text, when the cursor is there.
+    fn typed_word(&self) -> Option<String> {
+        let text = self.entry.text().to_string();
+        if text.ends_with(char::is_whitespace) || usize::try_from(self.entry.position()).ok() != Some(text.chars().count()) {
+            return None;
+        }
+        search_query::words(&text).pop()
+    }
+
+    fn update_suggestions(&self) {
+        while let Some(c) = self.suggest_list.first_child() {
+            self.suggest_list.remove(&c);
+        }
+        let word = self.typed_word().map(|w| w.to_ascii_lowercase()).unwrap_or_default();
+        let candidates = search_query::OPERATORS
+            .iter()
+            .map(|o| o.to_string())
+            .chain(State::ALL.iter().map(|s| format!("is:{}", s.key())))
+            .filter(|c| (word.len() >= 2 || word.contains(':')) && c.starts_with(&word) && *c != word);
+        let mut any = false;
+        for c in candidates {
+            let row = gtk::Label::builder().label(&c).xalign(0.0).css_classes(["monospace"]).build();
+            self.suggest_list.append(&row);
+            any = true;
+        }
+        if any {
+            self.suggest_list.select_row(self.suggest_list.row_at_index(0).as_ref());
+            self.suggest.popup();
+        } else {
+            self.suggest.popdown();
+        }
+    }
+
+    /// Replaces the typed word with the chosen operator; a complete one
+    /// becomes a pill.
+    fn accept_suggestion(&self) -> bool {
+        let Some(row) = self.suggest_list.selected_row() else { return false };
+        let Some(choice) = row.child().and_downcast::<gtk::Label>().map(|l| l.text().to_string()) else { return false };
+        self.suggest.popdown();
+        let text = self.entry.text().to_string();
+        let mut words = search_query::words(&text);
+        words.pop();
+        match Term::parse(&choice) {
+            Some(t) => {
+                self.set_text(&words.join(" "));
+                self.add_term(t);
+            }
+            None => {
+                words.push(choice);
+                self.set_text(&words.join(" "));
+            }
+        }
+        true
+    }
+
+    fn key(&self, key: gtk::gdk::Key) -> glib::Propagation {
+        use gtk::gdk::Key;
+        if self.suggest.is_visible() {
+            let step = match key {
+                Key::Down => 1,
+                Key::Up => -1,
+                Key::Tab => return if self.accept_suggestion() { glib::Propagation::Stop } else { glib::Propagation::Proceed },
+                Key::Escape => {
+                    self.suggest.popdown();
+                    return glib::Propagation::Stop;
+                }
+                _ => 0,
+            };
+            if step != 0 {
+                let n = self.suggest_list.selected_row().map_or(0, |r| r.index()) + step;
+                if let Some(r) = self.suggest_list.row_at_index(n.max(0)) {
+                    self.suggest_list.select_row(Some(&r));
+                }
+                return glib::Propagation::Stop;
+            }
+        }
+        if key == Key::BackSpace && self.entry.position() == 0 && !self.terms.borrow().is_empty() {
+            let last = self.terms.borrow().len() - 1;
+            self.remove_term(last);
+            self.emit_query();
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    }
+
+    fn install_actions(self: &Rc<Self>, add: &gtk::MenuButton) {
+        *self.me.borrow_mut() = Rc::downgrade(self);
+        let group = gio::SimpleActionGroup::new();
+        let insert = gio::SimpleAction::new("insert", Some(glib::VariantTy::STRING));
+        let weak = Rc::downgrade(self);
+        insert.connect_activate(move |_, v| {
+            let (Some(this), Some(op)) = (weak.upgrade(), v.and_then(|v| v.str().map(str::to_string))) else { return };
+            let text = this.entry.text().trim().to_string();
+            this.set_text(&if text.is_empty() { op } else { format!("{text} {op}") });
+            this.entry.grab_focus();
+            this.entry.set_position(-1);
+        });
+        group.add_action(&insert);
+        let term = gio::SimpleAction::new("add", Some(glib::VariantTy::STRING));
+        let weak = Rc::downgrade(self);
+        term.connect_activate(move |_, v| {
+            if let (Some(this), Some(t)) = (weak.upgrade(), v.and_then(|v| v.str().and_then(Term::parse))) {
+                this.add_term(t);
+            }
+        });
+        group.add_action(&term);
+        let date = gio::SimpleAction::new("date", Some(glib::VariantTy::STRING));
+        let (weak, anchor) = (Rc::downgrade(self), add.downgrade());
+        date.connect_activate(move |_, v| {
+            let (Some(this), Some(anchor), Some(kind)) = (weak.upgrade(), anchor.upgrade(), v.and_then(|v| v.str().map(str::to_string))) else {
+                return;
+            };
+            this.pick_date(&anchor, kind == "before");
+        });
+        group.add_action(&date);
+        self.field.insert_action_group("search", Some(&group));
+    }
+
+    /// A calendar under the "+" button; picking a day adds the condition.
+    fn pick_date(self: &Rc<Self>, anchor: &gtk::MenuButton, before: bool) {
+        let calendar = gtk::Calendar::new();
+        let title = gtk::Label::builder().label(if before { "Sent before" } else { "Sent on or after" }).css_classes(["heading"]).build();
+        let column = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        column.append(&title);
+        column.append(&calendar);
+        let pop = gtk::Popover::builder().child(&column).halign(gtk::Align::End).build();
+        pop.set_parent(anchor);
+        pop.connect_closed(|p| {
+            let p = p.clone();
+            glib::idle_add_local_once(move || p.unparent());
+        });
+        let weak = Rc::downgrade(self);
+        let p = pop.downgrade();
+        calendar.connect_day_selected(move |c| {
+            let d = c.date();
+            let day = format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day_of_month());
+            if let Some(this) = weak.upgrade() {
+                this.add_term(if before { Term::Before(day) } else { Term::After(day) });
+            }
+            if let Some(p) = p.upgrade() {
+                p.popdown();
+            }
+        });
+        pop.popup();
     }
 
     pub fn scope(&self) -> Scope {
@@ -283,7 +659,7 @@ impl Search {
 
     /// While results are checked the query and scope cannot change.
     pub fn set_locked(&self, locked: bool) {
-        self.entry.set_sensitive(!locked);
+        self.field.set_sensitive(!locked);
         // Both versions sit in one parent; disabling it covers both.
         if let Some(p) = self.scope.parent() {
             p.set_sensitive(!locked);

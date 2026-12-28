@@ -118,6 +118,11 @@ impl Window {
             viewer.set_contact_ctx(ctx);
         }
         let weak = Rc::downgrade(self);
+        viewer.set_own_addresses(move |folder| {
+            let Some(this) = weak.upgrade() else { return Vec::new() };
+            this.account_of(folder).map(|c| std::iter::once(c.account.sender()).chain(c.account.aliases()).collect()).unwrap_or_default()
+        });
+        let weak = Rc::downgrade(self);
         viewer.set_account_address(move |folder| {
             let this = weak.upgrade()?;
             this.account_of(folder).and_then(|c| c.account.address())

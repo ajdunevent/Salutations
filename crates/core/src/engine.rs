@@ -701,7 +701,7 @@ impl Engine {
     }
 
     /// The check interval for the connection in use.
-    fn refresh_now(&self, acct: &AccountState) -> offline::Refresh {
+    pub fn refresh_now(&self, acct: &AccountState) -> offline::Refresh {
         let normal = offline::read_refresh(&self.registry, &acct.account).unwrap_or(offline::DEFAULT_REFRESH);
         let metered_refresh = Settings::get().sync_for(&acct.account.uid).metered_refresh;
         match metered_refresh {
