@@ -55,7 +55,18 @@ pub struct Search {
     /// The bound rows' checkboxes, shown in selection mode.
     checks: Rc<RefCell<Vec<glib::WeakRef<gtk::Widget>>>>,
     on_checked: RefCell<Option<Rc<dyn Fn()>>>,
+    /// Asks the window to enter or leave selection mode.
+    on_mode: RefCell<Option<ModeRequest>>,
+    /// Selection mode was entered by a right click or long press, so it
+    /// ends when nothing is left checked.
+    quick_select: Cell<bool>,
+    /// Set by a long press, whose release must not also count as a tap.
+    long_fired: Rc<Cell<bool>>,
+    view: gtk::ListView,
 }
+
+type ModeRequest = Rc<dyn Fn(bool)>;
+type RowAction = Rc<dyn Fn(&MessageObject)>;
 
 /// Identifies a result across folders and accounts.
 pub fn key(account: &str, folder: &str, uid: &str) -> String {
@@ -148,6 +159,9 @@ impl Search {
         let select_mode: Rc<Cell<bool>> = Rc::default();
         let checks: Rc<RefCell<Vec<glib::WeakRef<gtk::Widget>>>> = Rc::default();
         let (selecting, bound) = (select_mode.clone(), checks.clone());
+        let on_context: Rc<RefCell<Option<RowAction>>> = Rc::default();
+        let long_fired: Rc<Cell<bool>> = Rc::default();
+        let (context, fired) = (on_context.clone(), long_fired.clone());
         factory.connect_bind(move |_, item| {
             let item = item.downcast_ref::<gtk::ListItem>().expect("list item");
             let Some(row) = item.item().and_downcast::<MessageObject>() else { return };
@@ -164,6 +178,28 @@ impl Search {
                     set_unread_class(&w, r.unread());
                 }
             });
+            // As in the message list: a right click or long press checks
+            // the row, entering selection mode, or toggles its check.
+            let menu_click = gtk::GestureClick::builder().button(gtk::gdk::BUTTON_SECONDARY).build();
+            let long_press = gtk::GestureLongPress::builder().touch_only(true).build();
+            long_press.set_propagation_phase(gtk::PropagationPhase::Capture);
+            for gesture in [menu_click.upcast::<gtk::Gesture>(), long_press.upcast::<gtk::Gesture>()] {
+                let (context, fired, row) = (context.clone(), fired.clone(), row.downgrade());
+                let fire = move |g: &gtk::Gesture| {
+                    let (Some(row), Some(cb)) = (row.upgrade(), context.borrow().clone()) else { return };
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    if g.is::<gtk::GestureLongPress>() {
+                        fired.set(true);
+                    }
+                    cb(&row);
+                };
+                if let Some(c) = gesture.downcast_ref::<gtk::GestureClick>() {
+                    c.connect_pressed(move |g, _, _, _| fire(g.upcast_ref()));
+                } else if let Some(l) = gesture.downcast_ref::<gtk::GestureLongPress>() {
+                    l.connect_pressed(move |g, _, _| fire(g.upcast_ref()));
+                }
+                widget.add_controller(gesture);
+            }
             item.set_child(Some(&widget));
         });
         view.set_factory(Some(&factory));
@@ -208,6 +244,10 @@ impl Search {
             select_mode,
             checks,
             on_checked: RefCell::new(None),
+            on_mode: RefCell::new(None),
+            quick_select: Cell::new(false),
+            long_fired,
+            view: view.clone(),
         });
         let weak = Rc::downgrade(&this);
         this.entry.connect_search_changed(move |_| {
@@ -258,6 +298,19 @@ impl Search {
         });
         this.install_actions(&add);
         let weak = Rc::downgrade(&this);
+        *on_context.borrow_mut() = Some(Rc::new(move |row: &MessageObject| {
+            let Some(this) = weak.upgrade() else { return };
+            if this.select_mode.get() {
+                row.set_checked(!row.checked());
+            } else {
+                this.request_mode(true);
+                // After the request: entering clears it.
+                this.quick_select.set(true);
+                row.set_checked(true);
+            }
+            this.emit_checked();
+        }));
+        let weak = Rc::downgrade(&this);
         this.scope.connect_active_name_notify(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.emit_query();
@@ -270,6 +323,11 @@ impl Search {
                 return;
             }
             let Some(row) = sel.selected_item().and_downcast::<MessageObject>() else { return };
+            if this.long_fired.take() {
+                let this = this.clone();
+                glib::idle_add_local_once(move || this.unselect());
+                return;
+            }
             if this.select_mode.get() {
                 // A tap checks or unchecks; nothing opens.
                 row.set_checked(!row.checked());
@@ -614,6 +672,12 @@ impl Search {
     /// Shows or hides the checkboxes; leaving selection mode unchecks all.
     pub fn set_select_mode(&self, on: bool) {
         self.select_mode.set(on);
+        self.quick_select.set(false);
+        if on {
+            self.view.add_css_class("selection-mode");
+        } else {
+            self.view.remove_css_class("selection-mode");
+        }
         if !on {
             for r in self.rows() {
                 r.set_checked(false);
@@ -645,12 +709,29 @@ impl Search {
         self.emit_checked();
     }
 
+    /// Called when a right click or long press asks to enter selection
+    /// mode, or the last such check is removed.
+    pub fn connect_mode_request(&self, f: impl Fn(bool) + 'static) {
+        *self.on_mode.borrow_mut() = Some(Rc::new(f) as ModeRequest);
+    }
+
+    fn request_mode(&self, on: bool) {
+        let cb = self.on_mode.borrow().clone();
+        match cb {
+            Some(cb) => cb(on),
+            None => self.set_select_mode(on),
+        }
+    }
+
     /// Called when the checked results change.
     pub fn connect_checked(&self, f: impl Fn() + 'static) {
         *self.on_checked.borrow_mut() = Some(Rc::new(f));
     }
 
     fn emit_checked(&self) {
+        if self.quick_select.get() && self.select_mode.get() && self.checked().is_empty() {
+            self.request_mode(false);
+        }
         let cb = self.on_checked.borrow().clone();
         if let Some(cb) = cb {
             cb();

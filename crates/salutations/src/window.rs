@@ -997,6 +997,12 @@ impl Window {
             }
         });
         let weak = Rc::downgrade(self);
+        self.search.connect_mode_request(move |on| {
+            if let Some(this) = weak.upgrade() {
+                this.window.change_action_state("select-mode", &on.to_variant());
+            }
+        });
+        let weak = Rc::downgrade(self);
         self.search.connect_checked(move || {
             if let Some(this) = weak.upgrade() {
                 this.checked_changed();

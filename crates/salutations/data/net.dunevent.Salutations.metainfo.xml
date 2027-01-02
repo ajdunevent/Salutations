@@ -78,6 +78,11 @@
   </screenshots>
 
   <releases>
+    <release version="0.11.1" date="2027-01-01">
+      <description>
+        <p>In search results, a right click or long press checks a message, as in the message list, and checked results now show their checks.</p>
+      </description>
+    </release>
     <release version="0.11.0" date="2026-12-28">
       <description>
         <p>Mailing lists can be left right from the message with Unsubscribe. Search takes from:, to:, subject:, is:, has:attachment, before:, and after:. A sender whose name shows another address, or whose domain uses letters that only look like familiar ones, is flagged as possibly imitating someone, and links to such sites always ask first. Addresses show their domains in lowercase, with a little more room between letters that run together, dates and times follow your region's format, and image attachments can be previewed below a message. Threads gather messages from other folders faster and keep them more current, rows that can't be selected say so, and the icons are slimmer.</p>
